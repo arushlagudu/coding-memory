@@ -121,11 +121,16 @@ test("parse-benchmark.cjs writes the same summary to the comment output file", (
   assert.equal(result.comment.trim(), result.stdout.trim());
 });
 
-test("ci.yml declares a benchmark job gated to push-to-main only", () => {
+// The standalone `benchmark` CI job (originally Phase 2, Item 16) was
+// removed: src/benchmark.ts measures stackmem's own real, continuously
+// -evolving production data under RLS device-identity scoping, which
+// turned out to be fundamentally unsuited to a deterministic CI gate —
+// the same "automation rate" naturally drifts over time regardless of
+// correct device credentials, so a fixed threshold was never going to
+// be stable. The benchmark stays a local, manual command; this just
+// guards against that live-data CI job being silently reintroduced.
+test("ci.yml does not run the live benchmark as a CI gate", () => {
   const workflow = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf-8");
-  assert.match(workflow, /benchmark:/);
-  assert.match(workflow, /if:\s*github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
-  assert.match(workflow, /npx tsx src\/benchmark\.ts/);
-  assert.match(workflow, /parse-benchmark\.cjs/);
-  assert.match(workflow, /createCommitComment/);
+  assert.doesNotMatch(workflow, /npx tsx src\/benchmark\.ts/);
+  assert.doesNotMatch(workflow, /createCommitComment/);
 });
