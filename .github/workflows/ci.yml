@@ -78,7 +78,7 @@ jobs:
       - run: npm run build
 
       - name: Restore stackmem device identity
-        if: ${{ secrets.STACKMEM_DEVICE_ID != '' }}
+        if: github.ref == 'refs/heads/main'
         env:
           STACKMEM_DEVICE_ID: ${{ secrets.STACKMEM_DEVICE_ID }}
           STACKMEM_DEVICE_SECRET: ${{ secrets.STACKMEM_DEVICE_SECRET }}
