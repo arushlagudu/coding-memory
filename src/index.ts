@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { analyzeCodebase, getFileSummary, findDependencies } from "./ast-index.js";
@@ -20,7 +20,7 @@ import {
   parseUtcDate,
   redactSecrets,
 } from "./scoring.js";
-import { supabase } from "./storage.js";
+import { computeContentShaForDedup, insertMemoryOrDuplicate, isConcurrentDuplicate, supabase } from "./storage.js";
 import { maybeTrackDailyActive, trackEvent } from "./telemetry.js";
 
 const CONTEXT_BUDGET_TOKENS = 2000;
@@ -69,7 +69,8 @@ server.registerTool(
       .select("*")
       .eq("project", project)
       .eq("resolved", false)
-      .eq("suggested", false);
+      .eq("suggested", false)
+      .is("deleted_at", null);
 
     if (error) {
       throw new Error(`Failed to load memories: ${error.message}`);
@@ -185,7 +186,8 @@ async function compressMemories(
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (error) {
     throw new Error(`Failed to load memories for compression: ${error.message}`);
@@ -236,6 +238,9 @@ const memoryTypeEnum = z.enum([
   "rejection",
   "constraint",
   "discovery",
+  "convention",
+  "gotcha",
+  "ownership",
 ]);
 
 server.registerTool(
@@ -243,7 +248,7 @@ server.registerTool(
   {
     title: "Save Memory",
     description:
-      "Persist a piece of project memory (decision, rejection, constraint, or discovery).",
+      "Persist a piece of project memory (decision, rejection, constraint, discovery, convention, gotcha, or ownership).",
     inputSchema: {
       project: z.string().describe("Project identifier"),
       type: memoryTypeEnum.describe("Category of memory being saved"),
@@ -257,7 +262,8 @@ server.registerTool(
       .from("memories")
       .select("id, content")
       .eq("project", project)
-      .eq("resolved", false);
+      .eq("resolved", false)
+      .is("deleted_at", null);
 
     if (existingError) {
       throw new Error(`Failed to load memories: ${existingError.message}`);
@@ -288,12 +294,29 @@ server.registerTool(
       }
     }
 
-    const { data: inserted, error } = await supabase
-      .from("memories")
-      .insert({ project, type, content, device_id: getDeviceId(), source: "mcp" })
-      .select("id")
-      .single();
+    const insertResult = await insertMemoryOrDuplicate(
+      supabase
+        .from("memories")
+        .insert({
+          project,
+          type,
+          content,
+          device_id: getDeviceId(),
+          source: "mcp",
+          commit_sha: computeContentShaForDedup(content),
+        })
+        .select("id")
+        .single()
+    );
 
+    if (isConcurrentDuplicate(insertResult)) {
+      return {
+        content: [{ type: "text", text: "Duplicate memory detected — skipping." }],
+        structuredContent: { saved: false, reason: "duplicate", detail: insertResult.reason },
+      };
+    }
+
+    const { data: inserted, error } = insertResult;
     if (error || !inserted) {
       throw new Error(`Failed to save memory: ${error?.message ?? "no row returned"}`);
     }
@@ -312,7 +335,8 @@ server.registerTool(
       .from("memories")
       .select("id", { count: "exact", head: true })
       .eq("project", project)
-      .eq("resolved", false);
+      .eq("resolved", false)
+      .is("deleted_at", null);
 
     if (countError) {
       throw new Error(`Failed to count memories: ${countError.message}`);
@@ -478,6 +502,42 @@ server.registerTool(
   })
 );
 
+// --- get_symbol_memories -----------------------------------------------------
+
+server.registerTool(
+  "get_symbol_memories",
+  {
+    title: "Get Symbol Memories",
+    description:
+      "Return all memories linked to a specific function or class name (set by `cm analyze`'s symbol-linking pass, or a save whose content mentions an indexed symbol).",
+    inputSchema: {
+      project: z.string().describe("Project identifier"),
+      symbol_name: z.string().describe("Function or class name to look up"),
+    },
+  },
+  withErrorReporting(async ({ project, symbol_name }) => {
+    const { data, error } = await supabase
+      .from("memories")
+      .select("id, type, content, symbol_links")
+      .eq("project", project)
+      .eq("resolved", false)
+      .is("deleted_at", null)
+      .contains("symbol_links", [symbol_name]);
+
+    if (error) {
+      throw new Error(`Failed to load memories: ${error.message}`);
+    }
+
+    const results = data ?? [];
+    return {
+      content: [
+        { type: "text", text: `${results.length} memory(ies) linked to symbol "${symbol_name}".` },
+      ],
+      structuredContent: { results },
+    };
+  })
+);
+
 // --- session_end -----------------------------------------------------------
 
 server.registerTool(
@@ -558,6 +618,163 @@ server.registerTool(
         message,
       },
     };
+  })
+);
+
+// --- resources (Phase 2, Item 13) -------------------------------------------
+
+// stackmem://project/{name}/memories — every unresolved, non-suggested
+// memory for a project as readable JSON, for any MCP client that reads
+// resources rather than calling tools.
+server.registerResource(
+  "project-memories",
+  new ResourceTemplate("stackmem://project/{name}/memories", { list: undefined }),
+  {
+    title: "Project Memories",
+    description: "All unresolved memories for a stackmem project.",
+    mimeType: "application/json",
+  },
+  withErrorReporting(async (uri, variables) => {
+    const project = String(variables.name);
+    const { data, error } = await supabase
+      .from("memories")
+      .select("*")
+      .eq("project", project)
+      .eq("resolved", false)
+      .eq("suggested", false)
+      .is("deleted_at", null);
+
+    if (error) {
+      throw new Error(`Failed to load memories: ${error.message}`);
+    }
+
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify({ project, memories: data ?? [] }, null, 2),
+        },
+      ],
+    };
+  })
+);
+
+// stackmem://project/{name}/brief — the same structured onboarding brief
+// `cm brief` prints, as readable markdown. Independently computed here
+// (not imported from cli.ts) to keep this a standalone server module —
+// the filtering mirrors cmdBrief in src/cli.ts exactly.
+server.registerResource(
+  "project-brief",
+  new ResourceTemplate("stackmem://project/{name}/brief", { list: undefined }),
+  {
+    title: "Project Brief",
+    description: "A structured onboarding brief for a stackmem project.",
+    mimeType: "text/markdown",
+  },
+  withErrorReporting(async (uri, variables) => {
+    const project = String(variables.name);
+
+    const { data, error } = await supabase
+      .from("memories")
+      .select("*")
+      .eq("project", project)
+      .eq("resolved", false)
+      .eq("suggested", false)
+      .is("deleted_at", null);
+    if (error) throw new Error(`Failed to load memories: ${error.message}`);
+    const memories = data ?? [];
+
+    const { data: fixData, error: fixError } = await supabase
+      .from("execution_log")
+      .select("problem, solution")
+      .eq("project", project)
+      .eq("resolved", false)
+      .order("created_at", { ascending: false })
+      .limit(5);
+    if (fixError) throw new Error(`Failed to load execution log: ${fixError.message}`);
+    const fixes = fixData ?? [];
+
+    const stackMemories = memories.filter((m) => /^tech stack:/i.test(m.content));
+    const decisions = memories
+      .filter((m) => m.type === "decision")
+      .map((m) => ({
+        ...m,
+        decay_score: computeDecayScore(parseUtcDate(m.created_at), m.access_count ?? 0, m.pinned ?? false),
+      }))
+      .sort((a, b) => b.decay_score - a.decay_score)
+      .slice(0, 5);
+    const constraints = memories.filter((m) => m.type === "constraint");
+    const gotchas = memories.filter((m) => m.type === "gotcha");
+    const openTodos = memories.filter((m) => m.type === "discovery" && /TODO/i.test(m.content));
+
+    const listOrNone = (items: string[]) => (items.length === 0 ? ["None."] : items.map((item) => `- ${item}`));
+
+    const lines = [
+      `# Project Brief: ${project}`,
+      `Generated: ${new Date().toISOString().slice(0, 10)}`,
+      "",
+      "## Stack",
+      ...listOrNone(stackMemories.map((m) => m.content)),
+      "",
+      "## Key Decisions",
+      ...listOrNone(decisions.map((m) => m.content)),
+      "",
+      "## Active Constraints",
+      ...listOrNone(constraints.map((m) => m.content)),
+      "",
+      "## Known Gotchas",
+      ...listOrNone(gotchas.map((m) => m.content)),
+      "",
+      "## Recent Fixes",
+      ...listOrNone(fixes.map((f) => `${f.problem} → ${f.solution ?? "(pending)"}`)),
+      "",
+      "## Open TODOs",
+      ...listOrNone(openTodos.map((m) => m.content)),
+      "",
+      "---",
+      `Run 'cm start ${project}' for full context.`,
+    ];
+
+    return {
+      contents: [{ uri: uri.href, mimeType: "text/markdown", text: lines.join("\n") }],
+    };
+  })
+);
+
+// --- prompts (Phase 2, Item 13) ----------------------------------------
+
+server.registerPrompt(
+  "remember_this",
+  {
+    title: "Remember This",
+    description: "Save this decision to stackmem.",
+    argsSchema: { content: z.string().describe("The decision to save") },
+  },
+  ({ content }) => ({
+    messages: [
+      {
+        role: "user",
+        content: { type: "text", text: `Save this decision to stackmem: ${content}` },
+      },
+    ],
+  })
+);
+
+server.registerPrompt(
+  "recall_context",
+  {
+    title: "Recall Context",
+    description: "Load stackmem context for a project.",
+    argsSchema: { project: z.string().describe("Project identifier") },
+  },
+  ({ project }) => ({
+    messages: [
+      {
+        role: "user",
+        content: { type: "text", text: `Load stackmem context for project: ${project}` },
+      },
+    ],
   })
 );
 

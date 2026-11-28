@@ -42,3 +42,68 @@ jobs:
 
       - run: npm ci
       - run: npx tsc --noEmit
+
+  # Phase 2, Item 16. push-to-main only (not PRs — the benchmark itself
+  # takes a while, and running it on every PR push would be wasted time
+  # on branches that haven't merged yet).
+  #
+  # IMPORTANT: src/benchmark.ts measures stackmem's own REAL, live memory
+  # data, not a synthetic fixture (RLS scopes every row by device_id —
+  # see src/storage.ts). A fresh CI runner has no ~/.stackmem/device.json
+  # and so a brand-new, never-before-seen device identity by default,
+  # which would see ZERO existing memories and make every threshold
+  # below meaningless (0%, divide-by-zero, or a parse failure). For this
+  # job to see the project's actual history, STACKMEM_DEVICE_ID and
+  # STACKMEM_DEVICE_SECRET must be set as repository secrets, copied
+  # from the already-registered device's ~/.stackmem/device.json that
+  # has been running `cm init`/the git hook against this repo. Without
+  # those secrets set, this job is expected to fail the thresholds —
+  # that's a device-identity/CI-setup gap, not a code bug.
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Restore stackmem device identity
+        if: ${{ secrets.STACKMEM_DEVICE_ID != '' }}
+        env:
+          STACKMEM_DEVICE_ID: ${{ secrets.STACKMEM_DEVICE_ID }}
+          STACKMEM_DEVICE_SECRET: ${{ secrets.STACKMEM_DEVICE_SECRET }}
+        run: |
+          mkdir -p "$HOME/.stackmem"
+          cat > "$HOME/.stackmem/device.json" <<DEVICE_JSON
+          {"device_id": "$STACKMEM_DEVICE_ID", "device_secret": "$STACKMEM_DEVICE_SECRET"}
+          DEVICE_JSON
+
+      - name: Run benchmark
+        run: npx tsx src/benchmark.ts | tee benchmark-output.txt
+
+      - name: Check thresholds (token reduction > 95%, duplicate F1 > 90%, automation > 90%)
+        run: node scripts/parse-benchmark.cjs benchmark-output.txt benchmark-comment.md
+
+      - name: Post results as a commit comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('benchmark-comment.md', 'utf-8');
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body,
+            });

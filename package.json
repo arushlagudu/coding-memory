@@ -5,7 +5,8 @@
   "main": "index.js",
   "type": "module",
   "bin": {
-    "cm": "src/cli.ts"
+    "cm": "src/cli.ts",
+    "stackmem": "src/cli.ts"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -30,7 +31,11 @@
     "@supabase/supabase-js": "^2.116.0",
     "better-sqlite3": "^13.0.3",
     "tree-sitter": "^0.21.1",
+    "tree-sitter-go": "^0.23.4",
+    "tree-sitter-java": "^0.23.5",
     "tree-sitter-javascript": "^0.23.1",
+    "tree-sitter-python": "^0.23.2",
+    "tree-sitter-rust": "^0.21.0",
     "tree-sitter-typescript": "^0.23.2",
     "zod": "^4.6.5"
   },

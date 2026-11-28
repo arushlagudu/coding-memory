@@ -143,7 +143,27 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm init --wizard` | Interactive, guided setup. |
 | `cm init --config` | Write a `.stackmem.json` config file. |
 | `cm uninstall [project] [path]` | Clean removal — reverses everything `cm init` wrote. |
+| `cm brief [--project] [--output <file>]` | Generate a structured project briefing for onboarding a new agent or teammate. |
+| `cm log [--project] [--limit N] [--type <type>]` | Reverse-chronological timeline mixing memories and fixes. |
+| `cm completions [bash\|zsh\|fish]` | Print a shell completion script to stdout. |
 | `cm help` | Show the full help message. |
+
+## Shell completions
+
+`cm completions` prints a tab-completion script for your shell — every subcommand, each subcommand's flags, and memory type values for `cm save`:
+
+```
+# bash
+source <(cm completions bash)
+
+# zsh
+source <(cm completions zsh)
+
+# fish
+cm completions fish | source
+```
+
+Add the matching line to your shell's startup file (`~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`) to load it in every new shell.
 
 ## The Memory Vault
 

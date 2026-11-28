@@ -107,6 +107,83 @@ export function hybridScore(a: string, b: string): number {
   return containment * 0.7 + overlap * 0.3;
 }
 
+// --- error-to-fix fingerprint matching ------------------------------------
+
+// Matches a leading-slash-free path-like token with a file extension
+// ("src/cli.ts", "lib/foo.py") — the extension requirement is what tells
+// this apart from a plain word containing dots (a version number, an
+// ellipsis).
+const FILE_PATH_TOKEN_RE = /\b[\w.-]+(?:\/[\w.-]+)+\.[a-zA-Z]{1,6}\b|\b[\w-]+\.[a-zA-Z]{1,6}\b/g;
+// Error-code-shaped tokens: ALL_CAPS identifiers (ENOENT, ERR_MODULE_NOT_FOUND)
+// or a short letter prefix directly followed by digits (TS2345, E404).
+const ERROR_CODE_TOKEN_RE = /\b[A-Z]{2,}[A-Z0-9_]*\b|\b[A-Za-z]{1,4}\d{2,}\b/g;
+// camelCase/PascalCase identifiers — a reasonable proxy for function/class
+// names mentioned in an error message ("getUserById is not a function").
+const IDENTIFIER_TOKEN_RE = /\b[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*\b/g;
+
+// Fingerprints a problem string for error-to-fix matching (Phase 2, Item 1):
+// lowercase, strip punctuation, and pull out the tokens that actually carry
+// identifying signal — file paths, error codes, function/class names —
+// since two problems that are otherwise worded completely differently
+// ("TypeError in src/auth.ts" vs. "src/auth.ts throws on login") should
+// still fingerprint the same way. Falls back to the normalized full string
+// when none of those patterns match, so every problem still gets a
+// non-empty, comparable fingerprint.
+export function computeProblemFingerprint(problem: string): string {
+  const filePaths = problem.match(FILE_PATH_TOKEN_RE) ?? [];
+  const errorCodes = problem.match(ERROR_CODE_TOKEN_RE) ?? [];
+  const identifiers = problem.match(IDENTIFIER_TOKEN_RE) ?? [];
+
+  const tokens = new Set<string>();
+  for (const token of [...filePaths, ...errorCodes, ...identifiers]) {
+    tokens.add(token.toLowerCase());
+  }
+
+  if (tokens.size > 0) {
+    return Array.from(tokens).sort().join("|");
+  }
+
+  return problem
+    .toLowerCase()
+    .replace(/[^\w\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export const FIX_MATCH_THRESHOLD = 0.6;
+
+export interface ExistingFix {
+  id: string;
+  problem: string;
+  solution: string | null;
+}
+
+export interface FixMatch {
+  id: string;
+  problem: string;
+  solution: string | null;
+  score: number;
+}
+
+// Finds the best-scoring existing fix whose problem text resembles
+// newProblem, above FIX_MATCH_THRESHOLD — reused by `cm fix`'s duplicate
+// check and `cm start`'s "you've hit this before" heads-up. Scans for the
+// best match rather than the first hit, same rationale as decideSaveAction.
+export function findBestFixMatch(
+  newProblem: string,
+  existingFixes: ExistingFix[],
+  threshold: number = FIX_MATCH_THRESHOLD
+): FixMatch | null {
+  let best: FixMatch | null = null;
+  for (const fix of existingFixes) {
+    const score = hybridScore(newProblem, fix.problem);
+    if (score > threshold && (!best || score > best.score)) {
+      best = { id: fix.id, problem: fix.problem, solution: fix.solution, score };
+    }
+  }
+  return best;
+}
+
 // --- memory links ------------------------------------------------------
 
 export interface ExistingMemory {

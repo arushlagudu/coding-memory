@@ -4,10 +4,11 @@
 // memories, one for all memory_links — everything else below is derived
 // from those two result sets in memory, so re-running this doesn't hammer
 // the backend. Run with: npx tsx src/benchmark.ts
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import nodeFs from "node:fs";
+import nodeOs from "node:os";
 import nodePath from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   applyContextBudget,
   computeDecayScore,
@@ -810,7 +811,219 @@ async function main() {
   console.log(DIVIDER);
 }
 
-main().catch((error) => {
-  console.error("Benchmark failed:", error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+// --- Multi-repo benchmark (Phase 2, Item 17) --------------------------------
+// Clones 3 real public TypeScript repos, installs stackmem against each,
+// makes 20 synthetic commits with a realistic feat/fix/chore mix, and
+// measures memories captured, token budget used, duplicate-detection
+// accuracy, and cm start latency — checking the single-project numbers
+// above still hold once there's a second real codebase's worth of
+// commit history behind them. Run with: npx tsx src/benchmark.ts --multi-repo
+
+const DIST_CLI_PATH = nodePath.join(REPO_ROOT, "dist", "cli.js");
+
+const MULTI_REPO_TARGETS = [
+  { name: "express", url: "https://github.com/expressjs/express.git" },
+  { name: "supabase-js", url: "https://github.com/supabase/supabase-js.git" },
+  { name: "got", url: "https://github.com/sindresorhus/got.git" },
+];
+
+// 8 feat + 6 fix + 6 chore = 20 commits. 2 feat and 2 fix messages are
+// exact repeats of an earlier one in the same list — decideSaveAction's
+// duplicate check (hybridScore > 0.85) should collapse each repeat into
+// its original rather than creating a second memory. chore is a
+// skip-routed conventional-commit type (see CONVENTIONAL_SKIP_TYPES in
+// cli.ts) and should contribute 0 memories regardless of wording.
+// Expected unique decision memories: (8 + 6) - 4 duplicates = 10.
+export function buildSyntheticCommitMessages(): string[] {
+  const feat = [
+    "feat: add rate limiting middleware for the API gateway",
+    "feat: implement JWT-based session refresh flow",
+    "feat: add pagination support to the list endpoints",
+    "feat: add rate limiting middleware for the API gateway",
+    "feat: support streaming responses for large payloads",
+    "feat: add webhook retry queue with exponential backoff",
+    "feat: implement JWT-based session refresh flow",
+    "feat: add OpenTelemetry tracing instrumentation",
+  ];
+  const fix = [
+    "fix: correct off-by-one error in cursor-based pagination",
+    "fix: prevent race condition in connection pool teardown",
+    "fix: correct off-by-one error in cursor-based pagination",
+    "fix: handle empty response body in retry logic",
+    "fix: resolve memory leak in long-lived websocket handlers",
+    "fix: handle empty response body in retry logic",
+  ];
+  const chore = [
+    "chore: bump devDependencies to latest minor versions",
+    "chore: update CI cache key for the build job",
+    "chore: tidy up eslint config formatting",
+    "chore: remove unused lockfile entries",
+    "chore: refresh changelog for the next release",
+    "chore: rename internal test fixtures directory",
+  ];
+  return [...feat, ...fix, ...chore];
+}
+
+export const EXPECTED_UNIQUE_DECISIONS = 10;
+export const DUPLICATES_INTRODUCED = 4;
+
+function cloneRepo(url: string, destDir: string): void {
+  execSync(`git clone --quiet --depth 1 ${url} ${JSON.stringify(destDir)}`, { stdio: "pipe" });
+}
+
+// Scoped to a throwaway $HOME — cm init registers the MCP server and
+// writes Claude Code hooks into $HOME/.claude*, which must never touch
+// the real environment running this benchmark. The commits and `cm
+// start` calls below deliberately do NOT use this override: they need
+// the AMBIENT real $HOME so the git hook's captures (and this script's
+// own `supabase` import, fixed to the ambient device identity at module
+// load) share one device identity under RLS — same rationale as
+// hook.test.ts's initStackmem/commit split.
+function initStackmemScoped(repoDir: string, project: string): void {
+  const fakeHome = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "stackmem-multibench-home-"));
+  nodeFs.writeFileSync(nodePath.join(fakeHome, ".claude.json"), JSON.stringify({ mcpServers: {} }), "utf-8");
+  execFileSync(process.execPath, [DIST_CLI_PATH, "init", project, "."], {
+    cwd: repoDir,
+    env: { ...process.env, HOME: fakeHome },
+    stdio: "pipe",
+  });
+
+  // Hook-captured memories default to suggested:true (pending `cm
+  // review`) and are excluded from `cm start` until promoted — the
+  // measurement below needs the hook's captures to land as permanent
+  // memories immediately, same as a real project that answered "no" to
+  // the wizard's review-queue prompt.
+  nodeFs.writeFileSync(
+    nodePath.join(repoDir, ".stackmem.json"),
+    JSON.stringify({ suggestedReview: false }, null, 2),
+    "utf-8"
+  );
+}
+
+function makeSyntheticCommits(repoDir: string, messages: string[]): void {
+  const scratchPath = nodePath.join(repoDir, "STACKMEM_BENCHMARK_SCRATCH.md");
+  messages.forEach((message, i) => {
+    nodeFs.appendFileSync(scratchPath, `Scratch entry ${i + 1}\n`, "utf-8");
+    execFileSync("git", ["add", "STACKMEM_BENCHMARK_SCRATCH.md"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync(
+      "git",
+      ["-c", "user.email=benchmark@stackmem.local", "-c", "user.name=stackmem-benchmark", "commit", "-q", "-m", message],
+      { cwd: repoDir, stdio: "pipe" }
+    );
+  });
+}
+
+interface MultiRepoResult {
+  repo: string;
+  memoriesCaptured: number;
+  duplicateDetectionAccuracy: number;
+  tokenBudgetUsed: number;
+  tokenBudgetTotal: number;
+  cmStartMs: number;
+}
+
+async function benchmarkOneRepo(target: { name: string; url: string }): Promise<MultiRepoResult> {
+  const project = `multibench-${target.name}-${Date.now()}`;
+  const repoDir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), `stackmem-multibench-${target.name}-`));
+
+  try {
+    cloneRepo(target.url, repoDir);
+    initStackmemScoped(repoDir, project);
+    makeSyntheticCommits(repoDir, buildSyntheticCommitMessages());
+
+    const start = Date.now();
+    const startOutput = execFileSync(process.execPath, [DIST_CLI_PATH, "start", project, "--json"], {
+      cwd: repoDir,
+      encoding: "utf-8",
+    });
+    const cmStartMs = Date.now() - start;
+
+    const parsed = JSON.parse(startOutput);
+    const decisionMemories = (parsed.memories ?? []).filter((m: any) => m.type === "decision");
+    const memoriesCaptured = decisionMemories.length;
+
+    // Accuracy against the known-introduced duplicate count: every
+    // duplicate correctly collapsed keeps the count at
+    // EXPECTED_UNIQUE_DECISIONS; any that leaked through as a separate
+    // memory (or any false-positive supersede that removed a genuine
+    // one) moves the count away from that target by the same margin.
+    const deviation = Math.abs(memoriesCaptured - EXPECTED_UNIQUE_DECISIONS);
+    const duplicateDetectionAccuracy = Math.max(0, 1 - deviation / DUPLICATES_INTRODUCED);
+
+    return {
+      repo: target.name,
+      memoriesCaptured,
+      duplicateDetectionAccuracy,
+      tokenBudgetUsed: parsed.token_budget?.used ?? 0,
+      tokenBudgetTotal: parsed.token_budget?.total ?? 0,
+      cmStartMs,
+    };
+  } finally {
+    // Cleanup: the memories this creates live under the ambient device's
+    // real identity (by design, see initStackmemScoped's comment) — left
+    // in place rather than deleted, since this script has no project-
+    // scoped delete helper of its own and the small, clearly-named
+    // multibench-* projects are harmless benchmark residue, consistent
+    // with how this repo's own "coding-memory" project accumulates real
+    // history. Only the cloned repo directory is cleaned up.
+    nodeFs.rmSync(repoDir, { recursive: true, force: true });
+  }
+}
+
+async function runMultiRepoBenchmark(): Promise<void> {
+  printHeader();
+  console.log("MULTI-REPO BENCHMARK (Phase 2, Item 17)");
+  console.log("Cloning 3 real repos, making 20 synthetic commits each, then measuring cm start.");
+  console.log("");
+
+  const results: MultiRepoResult[] = [];
+  for (const target of MULTI_REPO_TARGETS) {
+    console.log(`Running: ${target.name}...`);
+    results.push(await benchmarkOneRepo(target));
+  }
+
+  console.log("");
+  printTable(
+    ["Repo", "Memories", "Dup accuracy", "Tokens used", "Time to cm start"],
+    results.map((r) => [
+      r.repo,
+      String(r.memoriesCaptured),
+      pct(r.duplicateDetectionAccuracy),
+      `${r.tokenBudgetUsed}/${r.tokenBudgetTotal}`,
+      `${r.cmStartMs}ms`,
+    ])
+  );
+  console.log("");
+  console.log(`Expected unique decisions per repo: ${EXPECTED_UNIQUE_DECISIONS} (20 commits, ${DUPLICATES_INTRODUCED} intentional duplicates, 6 chore commits skipped)`);
+  console.log(DIVIDER);
+}
+
+// Guards the auto-run so importing this module (e.g. from a test file, to
+// reach exported pure helpers like buildSyntheticCommitMessages) doesn't
+// also fire a live Supabase-hitting benchmark — or, worse, a `--multi-repo`
+// run that clones 3 real repos — as a side effect. Same pattern as
+// cli.ts's isMainModule guard.
+function resolveMainModulePath(argvPath: string): string | null {
+  try {
+    return pathToFileURL(nodeFs.realpathSync(argvPath)).href;
+  } catch {
+    return null;
+  }
+}
+
+const isMainModule =
+  process.argv[1] != null && import.meta.url === resolveMainModulePath(process.argv[1]);
+
+if (isMainModule) {
+  if (process.argv.includes("--multi-repo")) {
+    runMultiRepoBenchmark().catch((error) => {
+      console.error("Multi-repo benchmark failed:", error instanceof Error ? error.message : error);
+      process.exit(1);
+    });
+  } else {
+    main().catch((error) => {
+      console.error("Benchmark failed:", error instanceof Error ? error.message : error);
+      process.exit(1);
+    });
+  }
+}

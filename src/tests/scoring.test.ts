@@ -5,11 +5,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  computeProblemFingerprint,
   containmentScore,
   containsNegationWord,
   decideSaveAction,
   computeDecayScore,
   extractEntities,
+  findBestFixMatch,
   hybridScore,
   ngramOverlap,
   redactSecrets,
@@ -120,4 +122,44 @@ test("redactSecrets catches AWS keys, API keys, bearer tokens, private keys, and
   );
 
   assert.match(redactSecrets("DATABASE_URL=postgres://user:pass@host:5432/db"), /\[REDACTED\]/);
+});
+
+// 11. Phase 2, Item 1: computeProblemFingerprint pulls out file paths,
+// error codes, and identifiers, and is case/punctuation-insensitive.
+test("computeProblemFingerprint extracts file paths, error codes, and identifiers", () => {
+  const fp = computeProblemFingerprint("TypeError in src/auth.ts: getUserById is not a function (TS2345)");
+  assert.match(fp, /src\/auth\.ts/);
+  assert.match(fp, /ts2345/);
+  assert.match(fp, /getuserbyid/);
+});
+
+test("computeProblemFingerprint is the same for reworded problems sharing key tokens", () => {
+  const a = computeProblemFingerprint("TypeError in src/auth.ts: getUserById is not a function");
+  const b = computeProblemFingerprint("src/auth.ts throws because getUserById isn't defined");
+  assert.equal(a, b);
+});
+
+test("computeProblemFingerprint falls back to the normalized string when no key tokens match", () => {
+  const fp = computeProblemFingerprint("Something went wrong, not sure what");
+  assert.equal(fp, "something went wrong not sure what");
+});
+
+// 12. Phase 2, Item 1: findBestFixMatch finds the best-scoring existing fix
+// above the 0.6 threshold, and returns null when nothing clears it.
+test("findBestFixMatch finds a fix whose problem text resembles the new problem", () => {
+  const existing = [
+    { id: "a", problem: "tsc error: moduleResolution must be set to Node16", solution: "set moduleResolution to Node16 in tsconfig" },
+    { id: "b", problem: "webhook returned 400 from stripe", solution: "verify the signature header first" },
+  ];
+  const match = findBestFixMatch("tsc fails with moduleResolution Node16 error", existing);
+  assert.ok(match, "expected a match");
+  assert.equal(match!.id, "a");
+});
+
+test("findBestFixMatch returns null when no existing fix is similar enough", () => {
+  const existing = [
+    { id: "a", problem: "webhook returned 400 from stripe", solution: "verify the signature header first" },
+  ];
+  const match = findBestFixMatch("completely unrelated postgres connection pooling issue", existing);
+  assert.equal(match, null);
 });

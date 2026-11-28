@@ -23,6 +23,7 @@
 //   )
 // );
 
+import { createHash } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { SUPABASE_ANON_KEY, SUPABASE_URL } from "./config.js";
 import { getDeviceId, getDeviceToken } from "./device.js";
@@ -172,6 +173,65 @@ export const supabase: SupabaseClient = new Proxy(rawSupabase, {
 // stackmem-vault repo. link_codes is RLS-scoped to the same 'x-device-id'
 // header as the policies above, so a device can create and poll only its own
 // codes; the vault reads them with the service-role key.
+
+// --- concurrent-duplicate handling -----------------------------------------
+//
+// memories_project_sha_unique is a unique index added directly in the
+// Supabase SQL editor after the adversarial concurrency test (Phase 2,
+// Item 18) found decideSaveAction's duplicate check is a classic
+// check-then-act race: N processes all SELECT existing memories before
+// any of them commits an INSERT, so every one of them independently
+// decides "created" — 10 concurrent `cm save` calls with identical
+// content produced 10 rows, not 1. This index is the DB-level backstop
+// for exactly that case, which no amount of client-side SELECT-then-
+// INSERT logic can close on its own. Postgres reports a violation as
+// error code 23505 (unique_violation); every call site that inserts
+// into memories after a decideSaveAction "created" decision wraps its
+// insert with insertMemoryOrDuplicate below, so a race loses gracefully
+// (a structured "duplicate" result) instead of surfacing a raw
+// Postgres error or crashing the caller.
+export interface ConcurrentDuplicateResult {
+  action: "duplicate";
+  reason: string;
+}
+
+// memories_project_sha_unique is defined on (project, commit_sha) — a
+// hook-captured save already populates commit_sha with the real git
+// SHA, but a manual (`cm save`) or MCP (`save_memory`) save never has
+// one, so it stays null. Postgres's UNIQUE treats every NULL as
+// distinct from every other NULL, so two manual saves of identical
+// content — commit_sha: null on both — would never collide on the
+// index at all; it'd have nothing to compare. This fills that gap with
+// a SHA-256 hex digest of the content for any save that isn't already
+// carrying a real commit SHA. 64 hex chars never collides with an
+// actual git SHA (40 or fewer) by length alone, so this can't ever be
+// mistaken for one downstream (e.g. the vault's GitHub-commit-link
+// feature already short-circuits on a null repo_url for every manual/
+// MCP save regardless, since only the hook populates repo_url).
+export function computeContentShaForDedup(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+export function isUniqueViolation(error: unknown): boolean {
+  return !!error && typeof error === "object" && (error as { code?: string }).code === "23505";
+}
+
+// A plain `"action" in result` check doesn't reliably narrow the union
+// below for every call site (PostgrestSingleResponse's type doesn't rule
+// the key out structurally) — this type predicate does.
+export function isConcurrentDuplicate(result: unknown): result is ConcurrentDuplicateResult {
+  return !!result && typeof result === "object" && (result as any).action === "duplicate";
+}
+
+export async function insertMemoryOrDuplicate<T extends { error: { code?: string } | null }>(
+  insertPromise: PromiseLike<T>
+): Promise<T | ConcurrentDuplicateResult> {
+  const result = await insertPromise;
+  if (isUniqueViolation(result.error)) {
+    return { action: "duplicate", reason: "concurrent save — sha already exists" };
+  }
+  return result;
+}
 
 // --- save-memory edge function (infrastructure only, not wired in) --------
 //

@@ -94,6 +94,24 @@ test("cm save with invalid type prints a targeted error, not the usage dump", ()
   }
 });
 
+// 2b. Phase 2, Item 3: the invalid-type error lists all 7 memory types,
+// including the three new ones (convention, gotcha, ownership).
+test("cm save invalid-type error lists convention, gotcha, and ownership", () => {
+  const dir = makeTempRepo();
+  try {
+    const result = runCli(
+      ["save", "regression-test-invalid-type-2", "bogus-type", "some memory content here"],
+      dir
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /convention/);
+    assert.match(result.stderr, /gotcha/);
+    assert.match(result.stderr, /ownership/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 3. cm delete with a fake UUID prints "No memory found".
 test('cm delete with a nonexistent UUID prints "No memory found"', () => {
   const dir = makeTempRepo();
@@ -298,6 +316,37 @@ main().finally(() => process.exit(0));
     assert.ok(elapsedMs < 4000, `expected timeout around 2s, took ${elapsedMs}ms`);
     const log = readFileSync(path.join(dir, ".coding-memory", "hook.log"), "utf-8");
     assert.match(log, /exceeded 2000ms timeout/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Phase 2, Item 6: `cm context --model <name>` uses that model's budget
+// for the call, regardless of .stackmem.json. --local keeps this test
+// network-free (cmdContextLocal never touches Supabase).
+test("cm context --local --model gpt-4o uses gpt-4o's 19200-token budget", () => {
+  const dir = makeTempRepo();
+  try {
+    runCliOk(["save", "regression-test-model-budget", "decision", "use postgres for storage", "--local"], dir);
+    const output = runCliOk(
+      ["context", "--project", "regression-test-model-budget", "storage", "--local", "--model", "gpt-4o"],
+      dir
+    );
+    assert.match(output, /\/19200 tokens used/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cm context --local --model <unknown> falls back to the 2000-token default", () => {
+  const dir = makeTempRepo();
+  try {
+    runCliOk(["save", "regression-test-model-fallback", "decision", "use postgres for storage", "--local"], dir);
+    const output = runCliOk(
+      ["context", "--project", "regression-test-model-fallback", "storage", "--local", "--model", "not-a-real-model"],
+      dir
+    );
+    assert.match(output, /\/2000 tokens used/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -252,3 +252,106 @@ test("find_dependencies: unindexed project path errors gracefully, not a crash",
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /AST index|analyze_codebase/i);
 });
+
+// --- get_symbol_memories (Phase 2, Item 4) ---------------------------------
+
+test("get_symbol_memories: happy path returns memories linked to a symbol", async () => {
+  const content = "mcp contract test: sampleFn silently swallows errors on empty input";
+  const saveResult: any = await client.callTool({
+    name: "save_memory",
+    arguments: { project: TEST_PROJECT, type: "gotcha", content },
+  });
+  assert.equal(saveResult.isError, undefined);
+
+  const { data: savedRow, error: lookupError } = await supabase
+    .from("memories")
+    .select("id")
+    .eq("project", TEST_PROJECT)
+    .eq("content", content)
+    .single();
+  assert.equal(lookupError, null);
+  const memoryId = savedRow!.id;
+  await supabase.from("memories").update({ symbol_links: ["sampleFn"] }).eq("id", memoryId);
+
+  const result: any = await client.callTool({
+    name: "get_symbol_memories",
+    arguments: { project: TEST_PROJECT, symbol_name: "sampleFn" },
+  });
+  assert.equal(result.isError, undefined);
+  assert.ok(result.structuredContent.results.some((m: any) => m.id === memoryId));
+});
+
+test("get_symbol_memories: missing required param errors instead of crashing", async () => {
+  const result: any = await client.callTool({
+    name: "get_symbol_memories",
+    arguments: { project: TEST_PROJECT },
+  });
+  assert.equal(result.isError, true);
+});
+
+test("get_symbol_memories: unknown symbol returns empty, not an error", async () => {
+  const result: any = await client.callTool({
+    name: "get_symbol_memories",
+    arguments: { project: TEST_PROJECT, symbol_name: "noSuchSymbolAnywhere" },
+  });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.results, []);
+});
+
+// --- resources and prompts (Phase 2, Item 13) ------------------------------
+
+test("stackmem://project/{name}/memories resource returns the project's memories as JSON", async () => {
+  const content = "mcp contract test: resource read of this decision";
+  await client.callTool({
+    name: "save_memory",
+    arguments: { project: TEST_PROJECT, type: "decision", content },
+  });
+
+  const result: any = await client.readResource({ uri: `stackmem://project/${TEST_PROJECT}/memories` });
+  assert.equal(result.contents.length, 1);
+  assert.equal(result.contents[0].mimeType, "application/json");
+  const parsed = JSON.parse(result.contents[0].text);
+  assert.equal(parsed.project, TEST_PROJECT);
+  assert.ok(parsed.memories.some((m: any) => m.content === content));
+});
+
+test("stackmem://project/{name}/memories resource returns an empty list for an unknown project", async () => {
+  // A fresh name, not UNKNOWN_PROJECT — that one already has a memory
+  // saved to it by an earlier test in this file ("save_memory: unknown
+  // project is accepted, not an error"), so it's not actually empty by
+  // this point.
+  const neverSeenProject = `mcp-test-never-seen-${Date.now()}`;
+  const result: any = await client.readResource({ uri: `stackmem://project/${neverSeenProject}/memories` });
+  const parsed = JSON.parse(result.contents[0].text);
+  assert.deepEqual(parsed.memories, []);
+});
+
+test("stackmem://project/{name}/brief resource returns the project brief as markdown", async () => {
+  await client.callTool({
+    name: "save_memory",
+    arguments: { project: TEST_PROJECT, type: "gotcha", content: "mcp contract test: a gotcha for the brief resource" },
+  });
+
+  const result: any = await client.readResource({ uri: `stackmem://project/${TEST_PROJECT}/brief` });
+  assert.equal(result.contents[0].mimeType, "text/markdown");
+  const text = result.contents[0].text;
+  assert.match(text, new RegExp(`# Project Brief: ${TEST_PROJECT}`));
+  assert.match(text, /## Known Gotchas/);
+  assert.match(text, /a gotcha for the brief resource/);
+});
+
+test("remember_this prompt returns a save-decision message with the given content", async () => {
+  const result: any = await client.getPrompt({ name: "remember_this", arguments: { content: "use postgres" } });
+  assert.equal(result.messages.length, 1);
+  assert.equal(result.messages[0].role, "user");
+  assert.match(result.messages[0].content.text, /Save this decision to stackmem: use postgres/);
+});
+
+test("recall_context prompt returns a load-context message with the given project", async () => {
+  const result: any = await client.getPrompt({ name: "recall_context", arguments: { project: TEST_PROJECT } });
+  assert.equal(result.messages.length, 1);
+  assert.match(
+    result.messages[0].content.text,
+    new RegExp(`Load stackmem context for project: ${TEST_PROJECT}`)
+  );
+});

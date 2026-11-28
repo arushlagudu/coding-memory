@@ -2,13 +2,20 @@
 import nodeFs from "node:fs";
 import nodeOs from "node:os";
 import nodePath from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
-import { analyzeCodebase } from "./ast-index.js";
+import type { SymbolRename } from "./ast-index.js";
+import { buildCompletionScript } from "./completions.js";
 import { GITHUB_CLIENT_ID, VAULT_URL } from "./config.js";
-import { defaultConfigFileContents, readStackmemConfig, STACKMEM_CONFIG_FILENAME } from "./config-file.js";
+import {
+  budgetForModel,
+  defaultConfigFileContents,
+  effectiveTokenBudget,
+  readStackmemConfig,
+  STACKMEM_CONFIG_FILENAME,
+} from "./config-file.js";
 import {
   localIncrementAccessCounts,
   localListFixes,
@@ -24,9 +31,12 @@ import {
   clusterMemories,
   computeDecayScore,
   computeMemoryLinks,
+  computeProblemFingerprint,
   decideSaveAction,
   estimateTokens,
   extractEntities,
+  findBestFixMatch,
+  type FixMatch,
   indicatesFailedApproach,
   isAuthRelatedFile,
   isCodeFile,
@@ -38,7 +48,7 @@ import {
   tokenize,
 } from "./scoring.js";
 import { reportError } from "./error-reporting.js";
-import { supabase } from "./storage.js";
+import { computeContentShaForDedup, insertMemoryOrDuplicate, isConcurrentDuplicate, supabase } from "./storage.js";
 import {
   disableTelemetry,
   enableTelemetry,
@@ -76,30 +86,44 @@ const CLAUDE_MD_MARKER = "the stackmem MCP server will automatically load memori
 const RULES_FILE_MARKER = "# stackmem — project memory (auto-updated)";
 const HOOK_BACKUP_SUFFIX = ".pre-stackmem";
 
-const MEMORY_TYPES = ["decision", "rejection", "constraint", "discovery"] as const;
+const MEMORY_TYPES = [
+  "decision",
+  "rejection",
+  "constraint",
+  "discovery",
+  "convention",
+  "gotcha",
+  "ownership",
+] as const;
 type MemoryType = (typeof MEMORY_TYPES)[number];
+
+const MEMORY_TYPES_LIST = MEMORY_TYPES.join(", ");
 
 const TYPE_LABELS: Record<MemoryType, string> = {
   decision: "Decisions",
   constraint: "Constraints",
   discovery: "Discoveries",
   rejection: "Rejections",
+  convention: "Conventions",
+  gotcha: "Gotchas",
+  ownership: "Ownership",
 };
 
 function usage(): never {
   console.error(`Usage:
-  cm start [project] [--hook] [--local]
-  cm save [project] <type> <content> [--force] [--local]  (type: decision|rejection|constraint|discovery)
+  cm start [project] [--hook] [--local] [--json]
+  cm save [project] <type> <content> [--force] [--local]  (type: decision|rejection|constraint|discovery|convention|gotcha|ownership)
   cm fix [project] <problem> <solution> [--local]
   cm analyze [project] <path>
-  cm search [--project <name>] <query> [--local]
+  cm search [--project <name>] <query> [--local] [--json]
   cm resolve [project] <memory-id>
   cm pin [project] <memory-id>
   cm unpin [project] <memory-id>
   cm review [--project <name>]
   cm edit [project] <memory-id>
   cm delete [project] <memory-id>
-  cm inspect [project] <memory-id>
+  cm restore [project] <memory-id>
+  cm inspect [project] <memory-id> [--json]
   cm compress [project]
   cm init <project> <path> [--config]
   cm init --wizard [path]
@@ -109,15 +133,18 @@ function usage(): never {
   cm open [--project <name>]
   cm purge [--project <name>] [--all]
   cm sync
-  cm context [--project <name>] <task> [--hook] [--local]
-  cm why [--project <name>] <file>
+  cm context [--project <name>] <task> [--hook] [--local] [--model <name>]
+  cm why [--project <name>] <file> [--json]
   cm session-end [project] [--summary <text>] [--errors <a,b>] [--files <a,b>] [--approaches <a,b>] [--hook]
-  cm doctor [--fix]
-  cm status [--project <name>]
+  cm doctor [--fix] [--json]
+  cm status [--project <name>] [--json]
+  cm brief [--project <name>] [--output <file>] [--json]
+  cm log [--project <name>] [--limit N] [--type <type>] [--json]
   cm undo [project]
   cm export [filename]
   cm import [project] <filename>
   cm telemetry [--enable] [--disable]
+  cm completions [bash|zsh|fish]
   cm help
 
   [project] is optional if a .stackmem file exists in the current
@@ -143,29 +170,46 @@ function cmdHelp() {
   .stackmem.json to use the local store automatically, with no flag,
   on every one of these commands.
 
-  cm start [project] [--hook] [--local]
+  --json (on start, search, status, why, inspect, log, brief, doctor)
+  prints raw JSON instead of formatted text, for scripting.
+
+  cm start [project] [--hook] [--local] [--json]
       Load all unresolved memories for a project, sorted by decay
       score and capped at a 2000 token context budget, grouped by
-      type (decisions, constraints, discoveries, rejections), with
-      linked memory ids shown under each entry. --hook switches to
-      plain-text output (no ids, scores, or separator lines) for use
-      as a Claude Code SessionStart hook command — see cm init.
+      type (decisions, constraints, discoveries, rejections,
+      conventions, gotchas, ownership), with linked memory ids shown
+      under each entry. Memories flagged stale by the hook's reality
+      check (a removed dependency or deleted file they refer to) are
+      shown in a "Possibly Stale" section first, and any pending error
+      that matches an already-solved fix is surfaced as a heads-up
+      before that. --hook switches to plain-text output (no ids,
+      scores, or separator lines) for use as a Claude Code SessionStart
+      hook command — see cm init.
 
   cm save [project] <type> <content> [--force] [--local]
       Save a new memory. <type> is one of: decision, rejection,
-      constraint, discovery. Automatically links to related existing
-      memories. If the new memory contradicts an existing one, prompts
-      to keep the old memory or replace it — pass --force to skip the
-      prompt and always replace.
+      constraint, discovery, convention, gotcha, ownership.
+      Automatically links to related existing memories. If the new
+      memory contradicts an existing one, prompts to keep the old
+      memory or replace it — pass --force to skip the prompt and
+      always replace.
 
   cm fix [project] <problem> <solution> [--local]
-      Record a problem and its solution for future reference.
+      Record a problem and its solution for future reference. If the
+      problem resembles an existing unresolved fix (hybrid score > 0.6
+      against its problem text), prompts to confirm it's the same
+      issue — if so, resolves the existing fix instead of creating a
+      duplicate.
 
   cm analyze [project] <path>
       Build an AST index (files, functions, classes) for the codebase
-      at <path>.
+      at <path>. Language is auto-detected from file extension:
+      .ts/.tsx/.js/.jsx (TypeScript/JavaScript), .py (Python), .go (Go),
+      .rs (Rust), .java (Java). Links existing memories to any indexed
+      symbol their content mentions, and carries those links forward
+      when a symbol is renamed.
 
-  cm search [--project <name>] <query> [--local]
+  cm search [--project <name>] <query> [--local] [--json]
       Search saved memories and past fixes for a project matching
       <query>. The whole query is always the full remaining text — use
       --project to search a project other than the one in .stackmem.
@@ -194,9 +238,15 @@ function cmdHelp() {
       $EDITOR isn't set), save the result.
 
   cm delete [project] <memory-id>
-      Delete a memory and any memory_links referencing it.
+      Soft-delete a memory (sets deleted_at) — hidden from every
+      query but recoverable with 'cm restore'. memory_links are left
+      alone; they're excluded from display the same way, and reappear
+      automatically on restore.
 
-  cm inspect [project] <memory-id>
+  cm restore [project] <memory-id>
+      Undo 'cm delete' — clears deleted_at on a tombstoned memory.
+
+  cm inspect [project] <memory-id> [--json]
       Show a rich view of a single memory: type, content, created
       date, access count, decay score, and resolved status, plus
       every linked memory (in either link direction) with its link
@@ -219,8 +269,9 @@ function cmdHelp() {
       committed, so they don't double your commit count or conflict
       across branches. Both files are added to .gitignore. With
       --config, also writes a default .stackmem.json (ignore patterns,
-      tokenBudget, decayLambda, captureTypes, minQualityScore — see
-      src/config-file.ts) if one doesn't already exist.
+      tokenBudget, decayLambda, captureTypes, minQualityScore,
+      modelContextWindow — see src/config-file.ts) if one doesn't
+      already exist.
 
   cm init --wizard [path]
       Interactive setup: prompts for the project name (detected from
@@ -278,15 +329,20 @@ function cmdHelp() {
       overwriting both files on disk only (never git add/commit).
       Project is read from .stackmem.
 
-  cm context [--project <name>] <task> [--hook] [--local]
+  cm context [--project <name>] <task> [--hook] [--local] [--model <name>]
       Return only the top 5 memories most relevant to a specific
       task, ranked by a blend of task relevance and decay score,
-      as a markdown block capped at a 2000 token budget. Use
+      as a markdown block capped at a token budget (2000 by default,
+      or 15% of modelContextWindow if set in .stackmem.json). Use
       --project to target a project other than the one in .stackmem.
       <task> is optional with --hook (ranks by decay alone) — used
       as a Claude Code PreCompact hook command; see cm init.
+      --model <name> uses that model's own budget for this call only,
+      overriding modelContextWindow: claude-3-5-sonnet and
+      claude-3-opus (30000), gpt-4o (19200), gemini-1.5-pro (150000).
+      An unrecognized name falls back to the 2000-token default.
 
-  cm why [--project <name>] <file>
+  cm why [--project <name>] <file> [--json]
       Show memories tied to a file: matched by Item 6's file_paths
       column (hook-captured commits that touched it) plus a plain
       content search for the file's path or basename, ranked by decay
@@ -310,7 +366,7 @@ function cmdHelp() {
       so a Stop-triggered run captures 0 memories until a future
       phase parses the session transcript directly.
 
-  cm doctor [--fix]
+  cm doctor [--fix] [--json]
       Check every integration point in the current directory — backend
       connection, MCP registration, .stackmem, git hook, and memory
       count — and report what's working and what's broken. With --fix,
@@ -321,11 +377,24 @@ function cmdHelp() {
       — those print guidance instead. Reports "Fixed: <item>" or
       "Could not auto-fix: <item>" for each failing check.
 
-  cm status [--project <name>]
+  cm status [--project <name>] [--json]
       One-screen project summary: memory/pinned/suggested counts,
       recorded fixes, the active token budget (and whether it's the
       default or from .stackmem.json), time since the last capture,
       and hook/MCP/backend/editor registration status.
+
+  cm brief [--project <name>] [--output <file>] [--json]
+      Generate a structured project briefing for onboarding a new
+      agent or teammate: tech stack, top 5 decisions by decay score,
+      every active constraint and gotcha, the 5 most recent fixes,
+      and discovery memories mentioning TODO. Prints to stdout, or
+      writes to <file> with --output.
+
+  cm log [--project <name>] [--limit N] [--type <type>] [--json]
+      Print a reverse-chronological timeline mixing memories and
+      fixes. Default limit: 20. --type filters to one memory type,
+      or "fix" to show only fixes (fixes have no type column, so
+      that's the only way to isolate them in this view).
 
   cm undo [project]
       Delete the most recently saved unresolved memory (and any
@@ -349,6 +418,14 @@ function cmdHelp() {
       version, OS, Node version; never code, file paths, or memory
       content) on or off. 'cm init --wizard' asks once during setup;
       this is how to change your answer later.
+
+  cm completions [bash|zsh|fish]
+      Print a shell completion script to stdout — tab-completes
+      every subcommand, each subcommand's flags, and memory type
+      values for 'cm save'. Add to your shell config:
+        bash: source <(cm completions bash)
+        zsh:  source <(cm completions zsh)
+        fish: cm completions fish | source
 
   cm help
       Show this help message.`);
@@ -476,6 +553,16 @@ function extractLocalFlag(args: string[]): { localMode: boolean; rest: string[] 
   return { localMode: explicitLocal || readStackmemConfig().localOnly, rest };
 }
 
+// Phase 2, Item 9: --json on cm start/search/status/why/inspect/log/
+// brief/doctor — same strip-and-report shape as extractLocalFlag, for a
+// boolean flag with no value.
+function extractJsonFlag(args: string[]): { jsonMode: boolean; rest: string[] } {
+  const idx = args.indexOf("--json");
+  const jsonMode = idx !== -1;
+  const rest = jsonMode ? [...args.slice(0, idx), ...args.slice(idx + 1)] : args;
+  return { jsonMode, rest };
+}
+
 // --- cm start ----------------------------------------------------------
 
 const RECENT_COMMITS_FOR_FILE_SIGNAL = 5;
@@ -572,6 +659,66 @@ function fileListOverlaps(filePaths: unknown, recentFiles: Set<string>): boolean
   });
 }
 
+// Phase 2, Item 1: finds unresolved, solution-less execution_log rows
+// ("recent git errors" — what cm session-end's --errors flag logs from the
+// Claude Code Stop hook) that fingerprint-match a fix that's already been
+// solved, and surfaces each match once, deduplicated by matched fix id.
+async function getHeadsUpWarnings(project: string): Promise<FixMatch[]> {
+  const { data: pendingRows, error: pendingError } = await supabase
+    .from("execution_log")
+    .select("id, problem")
+    .eq("project", project)
+    .eq("resolved", false)
+    .is("solution", null)
+    .order("created_at", { ascending: false })
+    .limit(10);
+
+  if (pendingError || !pendingRows || pendingRows.length === 0) return [];
+
+  const { data: solvedRows, error: solvedError } = await supabase
+    .from("execution_log")
+    .select("id, problem, solution")
+    .eq("project", project)
+    .eq("resolved", false)
+    .not("solution", "is", null);
+
+  if (solvedError || !solvedRows || solvedRows.length === 0) return [];
+
+  const warnings: FixMatch[] = [];
+  const seenMatchIds = new Set<string>();
+  for (const pending of pendingRows) {
+    const match = findBestFixMatch(pending.problem, solvedRows);
+    if (match && !seenMatchIds.has(match.id)) {
+      seenMatchIds.add(match.id);
+      warnings.push(match);
+    }
+  }
+  return warnings;
+}
+
+function printHeadsUpWarnings(warnings: FixMatch[]): void {
+  for (const warning of warnings) {
+    console.log(`⚠ Heads up: you've hit this before:`);
+    console.log(`  ${warning.problem} → ${warning.solution}`);
+    console.log("");
+  }
+}
+
+// Phase 2, Item 2: prints memories flagged stale by the hook's reality
+// check (a removed dependency or a deleted file they refer to) ahead of
+// everything else in cm start, so the agent knows to verify them first.
+function printStaleMemories(staleMemories: any[]): void {
+  if (staleMemories.length === 0) return;
+
+  console.log(`⚠ Possibly Stale (${staleMemories.length})`);
+  console.log("-".repeat(20));
+  for (const memory of staleMemories) {
+    console.log(`  [${memory.id}] (${memory.type}) ${memory.content}`);
+    console.log(`      stale_reason: ${memory.stale_reason}`);
+  }
+  console.log("");
+}
+
 // Plain-text, no ids/scores/box-drawing — meant to be injected directly
 // into a Claude Code SessionStart hook's context, not read by a human at
 // a terminal (that's the default, non---hook rendering below).
@@ -579,9 +726,26 @@ function printStartHookOutput(
   project: string,
   pinnedMemories: any[],
   unpinnedMemories: any[],
-  budgetedFixes: { problem: string; solution: string | null }[]
+  budgetedFixes: { problem: string; solution: string | null }[],
+  headsUpWarnings: FixMatch[] = [],
+  staleMemories: any[] = []
 ): void {
   console.log(`# Project memory: ${project}`);
+
+  if (headsUpWarnings.length > 0) {
+    console.log("");
+    for (const warning of headsUpWarnings) {
+      console.log(`⚠ Heads up: you've hit this before: ${warning.problem} → ${warning.solution}`);
+    }
+  }
+
+  if (staleMemories.length > 0) {
+    console.log("");
+    console.log("## Possibly Stale");
+    for (const memory of staleMemories) {
+      console.log(`- ${memory.content} (${memory.stale_reason})`);
+    }
+  }
 
   if (pinnedMemories.length > 0) {
     console.log("");
@@ -628,7 +792,7 @@ async function cmdStartLocal(project: string, hookMode: boolean): Promise<void> 
   const recentFiles = getRecentlyTouchedFiles();
   const prTitleTokens = getOpenPrTitleTokens();
   const config = readStackmemConfig();
-  const tokenBudget = config.tokenBudget;
+  const tokenBudget = effectiveTokenBudget(config);
 
   const scoredMemories = memories
     .map((memory) => {
@@ -699,7 +863,7 @@ async function cmdStartLocal(project: string, hookMode: boolean): Promise<void> 
   localIncrementAccessCounts(budgetedMemories.map((m) => m.id));
 }
 
-async function cmdStart(project: string, hookMode = false, localMode = false) {
+async function cmdStart(project: string, hookMode = false, localMode = false, jsonMode = false) {
   void trackEvent("session_start");
   void maybeTrackDailyActive();
 
@@ -712,13 +876,19 @@ async function cmdStart(project: string, hookMode = false, localMode = false) {
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (error) fail(`Failed to load memories: ${error.message}`);
 
   const memories = data ?? [];
   if (memories.length === 0) {
-    if (!hookMode) {
+    if (jsonMode) {
+      const emptyBudget = effectiveTokenBudget(readStackmemConfig());
+      console.log(
+        JSON.stringify({ project, memories: [], fixes: [], token_budget: { used: 0, total: emptyBudget } }, null, 2)
+      );
+    } else if (!hookMode) {
       console.log(`No memories found for "${project}".`);
       console.log("");
       console.log("Tip: run 'cm init' to seed tech stack memories from your project files.");
@@ -735,7 +905,7 @@ async function cmdStart(project: string, hookMode = false, localMode = false) {
   const prTitleTokens = getOpenPrTitleTokens();
 
   const config = readStackmemConfig();
-  const tokenBudget = config.tokenBudget;
+  const tokenBudget = effectiveTokenBudget(config);
 
   const scoredMemories = memories
     .map((memory) => {
@@ -806,13 +976,48 @@ async function cmdStart(project: string, hookMode = false, localMode = false) {
     linkedIdsByMemory.get(link.target_id)!.add(link.source_id);
   }
 
-  const pinnedMemories = budgetedMemories.filter((m) => m.pinned);
-  const unpinnedMemories = budgetedMemories.filter((m) => !m.pinned);
+  // Phase 2, Item 2: stale-flagged memories are pulled out of their normal
+  // type groups and shown in their own section up front, so the agent
+  // sees "verify this first" before anything else — not buried, and not
+  // duplicated into its type group too.
+  const staleMemories = budgetedMemories.filter((m) => m.stale_reason);
+  const pinnedMemories = budgetedMemories.filter((m) => m.pinned && !m.stale_reason);
+  const unpinnedMemories = budgetedMemories.filter((m) => !m.pinned && !m.stale_reason);
+  const headsUpWarnings = await getHeadsUpWarnings(project);
+
+  if (jsonMode) {
+    console.log(
+      JSON.stringify(
+        {
+          project,
+          memories: budgetedMemories,
+          fixes: budgetedFixes,
+          token_budget: { used: tokensUsed, total: tokenBudget },
+        },
+        null,
+        2
+      )
+    );
+    const incrementResults = await Promise.all(
+      budgetedMemories.map((memory) =>
+        supabase
+          .from("memories")
+          .update({ access_count: (memory.access_count ?? 0) + 1 })
+          .eq("id", memory.id)
+      )
+    );
+    const incrementError = incrementResults.find((result) => result.error)?.error;
+    if (incrementError) fail(`Failed to update access counts: ${incrementError.message}`);
+    return;
+  }
 
   if (hookMode) {
-    printStartHookOutput(project, pinnedMemories, unpinnedMemories, budgetedFixes);
+    printStartHookOutput(project, pinnedMemories, unpinnedMemories, budgetedFixes, headsUpWarnings, staleMemories);
   } else {
     console.log(`Loaded ${scoredMemories.length} memory(ies) for "${project}".\n`);
+
+    printHeadsUpWarnings(headsUpWarnings);
+    printStaleMemories(staleMemories);
 
     if (pinnedMemories.length > 0) {
       console.log(`Pinned (${pinnedMemories.length})`);
@@ -928,7 +1133,7 @@ interface SaveProvenance {
 // fallback).
 async function cmdSaveLocal(project: string, type: string, content: string): Promise<void> {
   if (!MEMORY_TYPES.includes(type as MemoryType)) {
-    fail(`Invalid memory type '${type}'. Valid types: decision, constraint, discovery, rejection.`);
+    fail(`Invalid memory type '${type}'. Valid types: ${MEMORY_TYPES_LIST}.`);
   }
   if (content.length > 500) {
     fail(
@@ -970,7 +1175,7 @@ async function cmdSave(
   }
 
   if (!MEMORY_TYPES.includes(type as MemoryType)) {
-    fail(`Invalid memory type '${type}'. Valid types: decision, constraint, discovery, rejection.`);
+    fail(`Invalid memory type '${type}'. Valid types: ${MEMORY_TYPES_LIST}.`);
   }
 
   if (content.length > 500) {
@@ -988,7 +1193,8 @@ async function cmdSave(
     .from("memories")
     .select("id, content")
     .eq("project", project)
-    .eq("resolved", false);
+    .eq("resolved", false)
+    .is("deleted_at", null);
 
   if (existingError) fail(`Failed to load memories: ${existingError.message}`);
 
@@ -1029,17 +1235,25 @@ async function cmdSave(
     // readStackmemConfig().suggestedReview (set via `cm init --wizard`)
     // lets a project opt out of the review queue entirely.
     suggested: source === "hook" && readStackmemConfig().suggestedReview,
+    // A hook capture already has a real git commit SHA; anything else
+    // (manual, mcp) gets a content hash instead so
+    // memories_project_sha_unique has a non-null value to compare —
+    // see computeContentShaForDedup's comment in storage.ts.
+    commit_sha: commitSha ?? computeContentShaForDedup(content),
   };
-  if (commitSha) insertPayload.commit_sha = commitSha;
   if (filePaths && filePaths.length > 0) insertPayload.file_paths = filePaths;
   if (author) insertPayload.author = author;
 
-  const { data: inserted, error } = await supabase
-    .from("memories")
-    .insert(insertPayload)
-    .select("id")
-    .single();
+  const insertResult = await insertMemoryOrDuplicate(
+    supabase.from("memories").insert(insertPayload).select("id").single()
+  );
 
+  if (isConcurrentDuplicate(insertResult)) {
+    console.log(`Duplicate memory detected — skipping. (${insertResult.reason})`);
+    return;
+  }
+
+  const { data: inserted, error } = insertResult;
   if (error || !inserted) fail(`Failed to save memory: ${error?.message ?? "no row returned"}`);
 
   const newMemoryId = inserted.id;
@@ -1063,7 +1277,8 @@ async function cmdSave(
     .from("memories")
     .select("id", { count: "exact", head: true })
     .eq("project", project)
-    .eq("resolved", false);
+    .eq("resolved", false)
+    .is("deleted_at", null);
 
   if (countError) fail(`Failed to count memories: ${countError.message}`);
 
@@ -1090,6 +1305,7 @@ async function cmdCheckCommit(project: string, commitSha: string): Promise<void>
     .select("id")
     .eq("project", project)
     .eq("commit_sha", commitSha)
+    .is("deleted_at", null)
     .limit(1);
 
   if (error) {
@@ -1106,6 +1322,64 @@ async function cmdCheckCommit(project: string, commitSha: string): Promise<void>
   process.exit(data && data.length > 0 ? 1 : 0);
 }
 
+// --- cm flag-stale (internal, used by the hook) -----------------------------
+
+// Not a user-facing command (same convention as check-commit) — the hook's
+// flagStale() calls this once per removed dependency or deleted file found
+// in a commit's diff. matchType "dependency" flags any unresolved memory
+// whose content mentions `value` (Check 1); "file" flags any unresolved
+// memory whose file_paths includes `value` (Check 2). Re-flagging a memory
+// that already carries this exact stale_reason is skipped — idempotent
+// across re-runs (amend, post-rewrite) the same way cmSave's commit_sha
+// guard is.
+async function cmdFlagStale(
+  project: string,
+  matchType: string,
+  value: string,
+  reason: string
+): Promise<void> {
+  const { data: candidates, error } = await supabase
+    .from("memories")
+    .select("id, content, file_paths, stale_reason")
+    .eq("project", project)
+    .eq("resolved", false)
+    .is("deleted_at", null);
+
+  if (error) {
+    console.error(`flag-stale: ${error.message}`);
+    return;
+  }
+
+  const lowerValue = value.toLowerCase();
+  // "removed dependency: X" / "added dependency: X" is the record OF the
+  // removal, not something the removal makes stale — excluded so a
+  // dependency removal doesn't flag the very memory documenting it.
+  const isRemovalRecordForValue = (content: string) =>
+    /^(removed|added) dependency:/i.test(content.trim()) && content.toLowerCase().includes(lowerValue);
+
+  for (const memory of candidates ?? []) {
+    const matches =
+      matchType === "dependency"
+        ? memory.content.toLowerCase().includes(lowerValue) && !isRemovalRecordForValue(memory.content)
+        : Array.isArray(memory.file_paths) && memory.file_paths.includes(value);
+
+    if (!matches || memory.stale_reason === reason) continue;
+
+    const { error: updateError } = await supabase
+      .from("memories")
+      .update({ stale_reason: reason })
+      .eq("id", memory.id);
+
+    if (updateError) {
+      console.error(`flag-stale: failed to update ${memory.id}: ${updateError.message}`);
+      continue;
+    }
+
+    console.log(`⚠ Memory may be stale: '${memory.content}'`);
+    console.log(`   Reason: ${reason}`);
+  }
+}
+
 // --- memory compression ----------------------------------------------------
 
 async function compressMemories(
@@ -1116,7 +1390,8 @@ async function compressMemories(
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (error) fail(`Failed to load memories for compression: ${error.message}`);
 
@@ -1167,6 +1442,20 @@ async function cmdCompress(project: string) {
 
 // --- cm fix --------------------------------------------------------------
 
+// Prompts on stdin before treating a new fix as a repeat of an existing one
+// — cm fix runs interactively, same rationale as confirmSupersede for saves.
+async function confirmSameIssue(match: FixMatch): Promise<boolean> {
+  console.log(
+    `Similar fix found:\n  Problem: ${match.problem}\n  Solution: ${match.solution ?? "(pending)"}\n`
+  );
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await rl.question("Is this the same issue? (y/n): ")).trim().toLowerCase();
+  rl.close();
+
+  return answer === "y" || answer === "yes";
+}
+
 async function cmdFix(project: string, problem: string, solution: string, localMode = false) {
   if (problem.trim().length === 0 || solution.trim().length === 0) {
     fail("Problem and solution cannot be empty.");
@@ -1181,9 +1470,37 @@ async function cmdFix(project: string, problem: string, solution: string, localM
     return;
   }
 
-  const { error } = await supabase
+  const { data: existingFixes, error: existingError } = await supabase
     .from("execution_log")
-    .insert({ project, problem, solution, resolved: false, device_id: getDeviceId() });
+    .select("id, problem, solution")
+    .eq("project", project)
+    .eq("resolved", false);
+
+  if (existingError) fail(`Failed to check existing fixes: ${existingError.message}`);
+
+  const match = findBestFixMatch(problem, existingFixes ?? []);
+  if (match) {
+    const sameIssue = await confirmSameIssue(match);
+    if (sameIssue) {
+      const { error: resolveError } = await supabase
+        .from("execution_log")
+        .update({ resolved: true })
+        .eq("id", match.id);
+      if (resolveError) fail(`Failed to resolve existing fix: ${resolveError.message}`);
+
+      console.log(`Resolved existing fix [${match.id}] — no duplicate created.`);
+      return;
+    }
+  }
+
+  const { error } = await supabase.from("execution_log").insert({
+    project,
+    problem,
+    solution,
+    resolved: false,
+    device_id: getDeviceId(),
+    problem_fingerprint: computeProblemFingerprint(problem),
+  });
 
   if (error) fail(`Failed to record fix: ${error.message}`);
 
@@ -1192,12 +1509,91 @@ async function cmdFix(project: string, problem: string, solution: string, localM
 
 // --- cm analyze ------------------------------------------------------------
 
+// Phase 2, Item 4: a renamed symbol (detected by analyzeCodebase comparing
+// this run's extraction against the previous one) carries forward any
+// memory that was linked to its old name — otherwise a rename silently
+// orphans every memory that referenced the symbol before the edit.
+async function applySymbolRenames(project: string, renames: SymbolRename[]): Promise<void> {
+  for (const rename of renames) {
+    const { data: linkedMemories, error } = await supabase
+      .from("memories")
+      .select("id, symbol_links")
+      .eq("project", project)
+      .eq("resolved", false)
+      .is("deleted_at", null)
+      .contains("symbol_links", [rename.oldName]);
+
+    if (error || !linkedMemories || linkedMemories.length === 0) continue;
+
+    for (const memory of linkedMemories) {
+      const updated = Array.from(
+        new Set((memory.symbol_links ?? []).map((s: string) => (s === rename.oldName ? rename.newName : s)))
+      );
+      await supabase.from("memories").update({ symbol_links: updated }).eq("id", memory.id);
+    }
+
+    console.log(`Updated symbol link: ${rename.oldName} → ${rename.newName} (${rename.file}:${rename.line})`);
+  }
+}
+
+// Phase 2, Item 4: links each unresolved memory to any function/class name
+// from the AST index that its content mentions — additive (merged with
+// whatever symbol_links a memory already has, e.g. from a rename above),
+// not a full replacement, so a symbol a memory no longer mentions isn't
+// silently unlinked by a later `cm analyze` run.
+async function linkMemoriesToSymbols(project: string, path: string): Promise<number> {
+  const { getSymbolMap } = await import("./ast-index.js");
+  const symbolMap = getSymbolMap(path);
+  const symbolNames = new Set(Object.keys(symbolMap));
+  if (symbolNames.size === 0) return 0;
+
+  const { data: memories, error } = await supabase
+    .from("memories")
+    .select("id, content, symbol_links")
+    .eq("project", project)
+    .eq("resolved", false)
+    .is("deleted_at", null);
+
+  if (error || !memories) return 0;
+
+  let linkedCount = 0;
+  for (const memory of memories) {
+    const mentionedTokens = memory.content.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [];
+    const existing = new Set<string>(memory.symbol_links ?? []);
+    const before = existing.size;
+
+    for (const token of mentionedTokens) {
+      if (symbolNames.has(token)) existing.add(token);
+    }
+
+    if (existing.size === before) continue;
+
+    const { error: updateError } = await supabase
+      .from("memories")
+      .update({ symbol_links: Array.from(existing) })
+      .eq("id", memory.id);
+
+    if (!updateError) linkedCount++;
+  }
+
+  return linkedCount;
+}
+
 async function cmdAnalyze(project: string, path: string) {
-  void project;
+  const { analyzeCodebase } = await import("./ast-index.js");
   const summary = analyzeCodebase(path);
   console.log(`Indexed ${summary.files_indexed} file(s):`);
   console.log(`  functions: ${summary.functions}`);
   console.log(`  classes:   ${summary.classes}`);
+
+  if (summary.renames.length > 0) {
+    await applySymbolRenames(project, summary.renames);
+  }
+
+  const linkedCount = await linkMemoriesToSymbols(project, path);
+  if (linkedCount > 0) {
+    console.log(`Linked ${linkedCount} memory(ies) to symbols.`);
+  }
 }
 
 // --- cm search -------------------------------------------------------------
@@ -1250,7 +1646,7 @@ function cmdSearchLocal(project: string, query: string): void {
   printSearchResults(memoryResults, fixResults, " (local)");
 }
 
-async function cmdSearch(project: string, query: string, localMode = false) {
+async function cmdSearch(project: string, query: string, localMode = false, jsonMode = false) {
   if (localMode) {
     return cmdSearchLocal(project, query);
   }
@@ -1259,6 +1655,7 @@ async function cmdSearch(project: string, query: string, localMode = false) {
     .from("memories")
     .select("*")
     .eq("project", project)
+    .is("deleted_at", null)
     .ilike("content", `%${query}%`);
 
   if (memoriesError) fail(`Failed to search memories: ${memoriesError.message}`);
@@ -1273,6 +1670,11 @@ async function cmdSearch(project: string, query: string, localMode = false) {
 
   const memoryResults = memories ?? [];
   const fixResults = fixes ?? [];
+
+  if (jsonMode) {
+    console.log(JSON.stringify({ project, query, memories: memoryResults, fixes: fixResults }, null, 2));
+    return;
+  }
 
   if (memoryResults.length === 0 && fixResults.length === 0) {
     console.log("No results found");
@@ -1311,6 +1713,7 @@ async function cmdResolve(project: string, memoryId: string) {
     .update({ resolved: true })
     .eq("project", project)
     .eq("id", memoryId)
+    .is("deleted_at", null)
     .select("id");
 
   if (error) fail(`Failed to resolve memory: ${error.message}`);
@@ -1331,6 +1734,7 @@ async function setPinned(project: string, memoryId: string, pinned: boolean): Pr
     .update({ pinned })
     .eq("project", project)
     .eq("id", memoryId)
+    .is("deleted_at", null)
     .select("id");
 
   if (error) fail(`Failed to ${pinned ? "pin" : "unpin"} memory: ${error.message}`);
@@ -1353,19 +1757,19 @@ async function cmdUnpin(project: string, memoryId: string): Promise<void> {
 
 // --- cm delete -------------------------------------------------------------
 
+// Phase 2, Item 14: soft delete — sets deleted_at instead of removing the
+// row, so `cm restore` can bring it back. memory_links are left alone
+// (not deleted): every memories query elsewhere filters deleted_at IS
+// NULL, which already keeps a tombstoned memory's links out of every
+// display; restoring just makes them visible again, for free, with no
+// separate link-restore step needed.
 async function cmdDelete(project: string, memoryId: string) {
-  const { error: linksError } = await supabase
-    .from("memory_links")
-    .delete()
-    .or(`source_id.eq.${memoryId},target_id.eq.${memoryId}`);
-
-  if (linksError) fail(`Failed to delete memory links: ${linksError.message}`);
-
   const { data, error } = await supabase
     .from("memories")
-    .delete()
+    .update({ deleted_at: new Date().toISOString() })
     .eq("project", project)
     .eq("id", memoryId)
+    .is("deleted_at", null)
     .select("id");
 
   if (error) fail(`Failed to delete memory: ${error.message}`);
@@ -1376,6 +1780,29 @@ async function cmdDelete(project: string, memoryId: string) {
   }
 
   console.log(`Deleted memory [${memoryId}]`);
+}
+
+// Phase 2, Item 14: clears deleted_at, undoing cmdDelete. Only matches a
+// memory that's currently tombstoned — restoring a never-deleted or
+// already-active memory is a no-op reported the same way an unknown id
+// is, since from the caller's perspective both mean "nothing to restore."
+async function cmdRestore(project: string, memoryId: string) {
+  const { data, error } = await supabase
+    .from("memories")
+    .update({ deleted_at: null })
+    .eq("project", project)
+    .eq("id", memoryId)
+    .not("deleted_at", "is", null)
+    .select("id");
+
+  if (error) fail(`Failed to restore memory: ${error.message}`);
+
+  if (!data || data.length === 0) {
+    console.log(`No deleted memory found with ID [${memoryId}]`);
+    return;
+  }
+
+  console.log(`Restored memory [${memoryId}]`);
 }
 
 // --- shared: relative time + $EDITOR prompt (cm review, cm edit, cm status)
@@ -1478,6 +1905,7 @@ async function cmdReview(project: string): Promise<void> {
     .eq("project", project)
     .eq("resolved", false)
     .eq("suggested", true)
+    .is("deleted_at", null)
     .order("created_at", { ascending: true });
 
   if (error) fail(`Failed to load suggested memories: ${error.message}`);
@@ -1556,6 +1984,7 @@ async function cmdEdit(project: string, memoryId: string): Promise<void> {
     .select("id, content")
     .eq("project", project)
     .eq("id", memoryId)
+    .is("deleted_at", null)
     .single();
 
   if (error || !memory) {
@@ -1584,12 +2013,13 @@ function formatDate(dateString: string): string {
   });
 }
 
-async function cmdInspect(project: string, memoryId: string) {
+async function cmdInspect(project: string, memoryId: string, jsonMode = false) {
   const { data: memory, error } = await supabase
     .from("memories")
     .select("*")
     .eq("project", project)
     .eq("id", memoryId)
+    .is("deleted_at", null)
     .single();
 
   if (error || !memory) fail(`Memory [${memoryId}] not found for "${project}".`);
@@ -1627,7 +2057,8 @@ async function cmdInspect(project: string, memoryId: string) {
     const { data: linkedRows, error: linkedError } = await supabase
       .from("memories")
       .select("id, type, content, created_at")
-      .in("id", linkedIds);
+      .in("id", linkedIds)
+      .is("deleted_at", null);
 
     if (linkedError) fail(`Failed to load linked memories: ${linkedError.message}`);
 
@@ -1652,6 +2083,17 @@ async function cmdInspect(project: string, memoryId: string) {
     }
     return false;
   });
+
+  if (jsonMode) {
+    console.log(
+      JSON.stringify(
+        { memory: { ...memory, decay_score: decayScore }, linked_memories: linkedMemories, related_fixes: relatedFixes },
+        null,
+        2
+      )
+    );
+    return;
+  }
 
   const divider = "─".repeat(40);
   console.log(divider);
@@ -1714,7 +2156,7 @@ const DEFAULT_STACKMEM_CONFIG = {
   ignore: [],
   tokenBudget: 2000,
   decayLambda: 0.05,
-  captureTypes: ["decision", "constraint", "discovery", "rejection"],
+  captureTypes: ["decision", "constraint", "discovery", "rejection", "convention", "gotcha"],
   minQualityScore: 0.3,
 };
 
@@ -1860,6 +2302,21 @@ function cmSave(type, content) {
 
   execFileSync("node", args, { stdio: "inherit" });
   savedItems.push(\`\${type}: \${content}\`);
+}
+
+// Phase 2, Item 2: flags existing memories as possibly stale when a
+// commit removes something they refer to — a dependency or a file. Shells
+// out to the compiled CLI (same pattern as cmSave) so the actual query/
+// update runs in a real Node process with Supabase access, not inline in
+// this hook script. stdio: "inherit" surfaces the "⚠ Memory may be stale"
+// lines directly in the commit's hook output.
+function flagStale(matchType, value, reason) {
+  const args = [CLI_PATH, "flag-stale", PROJECT, matchType, value, reason];
+  try {
+    execFileSync("node", args, { stdio: "inherit" });
+  } catch {
+    // Never let a staleness check fail the commit.
+  }
 }
 
 function basename(filePath) {
@@ -2010,15 +2467,28 @@ if (!isFirstCommit) {
 const lines = diff.split("\\n");
 let currentFile = null;
 let isNewFile = false;
+let isDeletedFile = false;
 let inDependenciesSection = false;
 
 for (const line of isFirstCommit ? [] : lines) {
   if (line.startsWith("diff --git")) {
     isNewFile = false;
+    isDeletedFile = false;
     inDependenciesSection = false;
   }
   if (line.startsWith("new file mode")) {
     isNewFile = true;
+  }
+  if (line.startsWith("deleted file mode")) {
+    isDeletedFile = true;
+  }
+
+  if (line.startsWith("--- ") && isDeletedFile) {
+    let deletedPath = line.slice(4);
+    if (deletedPath.startsWith("a/")) deletedPath = deletedPath.slice(2);
+    if (deletedPath !== "/dev/null") {
+      flagStale("file", deletedPath, \`file deleted: \${deletedPath}\`);
+    }
   }
 
   if (line.startsWith("+++ ")) {
@@ -2079,8 +2549,10 @@ for (const line of isFirstCommit ? [] : lines) {
     if (isPackageJson && inDependenciesSection) {
       const pkgMatch = codeLine.match(/"([a-z][\\w-]+)"\\s*:/);
       if (pkgMatch && pkgMatch[1] !== "dependencies" && pkgMatch[1] !== "devDependencies") {
-        const content = redactSecrets(\`removed dependency: \${pkgMatch[1]}\`);
+        const removedPackage = pkgMatch[1];
+        const content = redactSecrets(\`removed dependency: \${removedPackage}\`);
         cmSave("rejection", content);
+        flagStale("dependency", removedPackage, \`dependency '\${removedPackage}' was removed\`);
       }
     }
     continue;
@@ -2117,7 +2589,15 @@ for (const line of isFirstCommit ? [] : lines) {
     if (/^\\+\\s*(\\/\\/|#)\\s*(TODO:|FIXME:|HACK:|XXX:)/.test(line)) {
       const truncated = codeLine.trim().slice(0, 100);
       const content = redactSecrets(\`open issue from commit: \${truncated}\`);
-      cmSave("discovery", content);
+      cmSave("gotcha", content);
+    }
+
+    if (currentFile && basename(currentFile).startsWith(".eslintrc")) {
+      const truncated = codeLine.trim().slice(0, 100);
+      if (truncated.length > 0) {
+        const content = redactSecrets(\`eslint rule changed: \${truncated}\`);
+        cmSave("convention", content);
+      }
     }
   }
 }
@@ -2610,7 +3090,15 @@ function writeClaudeCodeHooks(project: string, resolvedPath: string): void {
 // Section order for the generated rules-file markdown — matches the order
 // memories are presented in everywhere else (cm context's CONTEXT_TYPE_ORDER),
 // not MEMORY_TYPES' declaration order.
-const RULES_FILE_TYPE_ORDER: MemoryType[] = ["decision", "constraint", "rejection", "discovery"];
+const RULES_FILE_TYPE_ORDER: MemoryType[] = [
+  "decision",
+  "constraint",
+  "rejection",
+  "discovery",
+  "convention",
+  "gotcha",
+  "ownership",
+];
 
 // Builds the markdown written into .cursorrules / .windsurfrules: the
 // project's unresolved memories (decay-ranked, budget-capped so an
@@ -2622,7 +3110,8 @@ async function generateRulesContent(project: string): Promise<string> {
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (memoriesError) fail(`Failed to load memories: ${memoriesError.message}`);
 
@@ -2786,7 +3275,8 @@ async function seedMemories(project: string, resolvedPath: string): Promise<numb
     .from("memories")
     .select("id, content")
     .eq("project", project)
-    .eq("resolved", false);
+    .eq("resolved", false)
+    .is("deleted_at", null);
 
   if (existingError) fail(`Failed to load memories: ${existingError.message}`);
 
@@ -2869,6 +3359,7 @@ async function seedMemories(project: string, resolvedPath: string): Promise<numb
     if (await trySeedMemory(project, existingMemories, "discovery", content)) seededCount++;
   }
 
+  const { analyzeCodebase } = await import("./ast-index.js");
   analyzeCodebase(resolvedPath);
 
   return seededCount;
@@ -3401,7 +3892,15 @@ async function cmdPurgeAll(): Promise<void> {
 
 // --- cm context ------------------------------------------------------------
 
-const CONTEXT_TYPE_ORDER: MemoryType[] = ["decision", "constraint", "rejection", "discovery"];
+const CONTEXT_TYPE_ORDER: MemoryType[] = [
+  "decision",
+  "constraint",
+  "rejection",
+  "discovery",
+  "convention",
+  "gotcha",
+  "ownership",
+];
 const CONTEXT_TOP_N = 5;
 
 // task is null for the PreCompact hook — there's no user-typed task at a
@@ -3409,7 +3908,12 @@ const CONTEXT_TOP_N = 5;
 // — so ranking falls back to decay score alone instead of diluting it
 // with a relevance score computed against an empty string.
 // Mirrors cmdContext's ranking against local-store.ts.
-function cmdContextLocal(project: string, task: string | null, hookMode: boolean): void {
+function cmdContextLocal(
+  project: string,
+  task: string | null,
+  hookMode: boolean,
+  modelOverride: string | null = null
+): void {
   const memories = localListMemories(project);
   if (memories.length === 0) {
     if (!hookMode) console.log(`No memories found for "${project}". (local)`);
@@ -3417,7 +3921,7 @@ function cmdContextLocal(project: string, task: string | null, hookMode: boolean
   }
 
   const config = readStackmemConfig();
-  const tokenBudget = config.tokenBudget;
+  const tokenBudget = modelOverride != null ? budgetForModel(modelOverride) : effectiveTokenBudget(config);
 
   const scoredMemories = memories
     .map((memory) => {
@@ -3457,9 +3961,15 @@ function cmdContextLocal(project: string, task: string | null, hookMode: boolean
   console.log(lines.join("\n"));
 }
 
-async function cmdContext(project: string, task: string | null, hookMode = false, localMode = false) {
+async function cmdContext(
+  project: string,
+  task: string | null,
+  hookMode = false,
+  localMode = false,
+  modelOverride: string | null = null
+) {
   if (localMode) {
-    return cmdContextLocal(project, task, hookMode);
+    return cmdContextLocal(project, task, hookMode, modelOverride);
   }
 
   const { data, error } = await supabase
@@ -3467,7 +3977,8 @@ async function cmdContext(project: string, task: string | null, hookMode = false
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (error) fail(`Failed to load memories: ${error.message}`);
 
@@ -3478,7 +3989,7 @@ async function cmdContext(project: string, task: string | null, hookMode = false
   }
 
   const config = readStackmemConfig();
-  const tokenBudget = config.tokenBudget;
+  const tokenBudget = modelOverride != null ? budgetForModel(modelOverride) : effectiveTokenBudget(config);
 
   const scoredMemories = memories
     .map((memory) => {
@@ -3533,7 +4044,7 @@ function fileMentionedInContent(content: string, file: string, baseName: string)
   return lower.includes(file.toLowerCase()) || lower.includes(baseName.toLowerCase());
 }
 
-async function cmdWhy(project: string, file: string) {
+async function cmdWhy(project: string, file: string, jsonMode = false) {
   const baseName = file.split("/").pop() ?? file;
 
   const { data, error } = await supabase
@@ -3541,11 +4052,23 @@ async function cmdWhy(project: string, file: string) {
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", false);
+    .eq("suggested", false)
+    .is("deleted_at", null);
 
   if (error) fail(`Failed to load memories: ${error.message}`);
 
   const memories = data ?? [];
+
+  // Phase 2, Item 4: symbols defined in this file extend the match set
+  // too — a memory can be tied to this file by mentioning a function/
+  // class it defines even when the memory never names the file itself
+  // (e.g. "getUserById silently returns all records on an empty array").
+  const { getSymbolNamesInFile } = await import("./ast-index.js");
+  const fileSymbols = new Set(getSymbolNamesInFile(process.cwd(), file));
+  const matchesViaSymbol = (memory: any) =>
+    fileSymbols.size > 0 &&
+    Array.isArray(memory.symbol_links) &&
+    memory.symbol_links.some((symbol: string) => fileSymbols.has(symbol));
 
   // file_paths (structured, from Item 6) and a content substring search
   // are combined into one match set rather than one gating the other as
@@ -3556,12 +4079,17 @@ async function cmdWhy(project: string, file: string) {
   const matched = memories.filter(
     (memory) =>
       fileMatchesPaths(memory.file_paths, file, baseName) ||
-      fileMentionedInContent(memory.content, file, baseName)
+      fileMentionedInContent(memory.content, file, baseName) ||
+      matchesViaSymbol(memory)
   );
 
   if (matched.length === 0) {
-    console.log(`No memories found for ${file}.`);
-    console.log("Make some commits touching this file to build up context.");
+    if (jsonMode) {
+      console.log(JSON.stringify({ project, file, memories: [] }, null, 2));
+    } else {
+      console.log(`No memories found for ${file}.`);
+      console.log("Make some commits touching this file to build up context.");
+    }
     return;
   }
 
@@ -3578,6 +4106,11 @@ async function cmdWhy(project: string, file: string) {
     }))
     .sort((a, b) => b.decay_score - a.decay_score);
 
+  if (jsonMode) {
+    console.log(JSON.stringify({ project, file, memories: scoredMemories }, null, 2));
+    return;
+  }
+
   console.log(`Decisions and constraints tied to ${file}:\n`);
 
   for (const type of MEMORY_TYPES) {
@@ -3587,7 +4120,13 @@ async function cmdWhy(project: string, file: string) {
     console.log(`${TYPE_LABELS[type]} (${group.length})`);
     console.log("-".repeat(TYPE_LABELS[type].length + 4));
     for (const memory of group) {
-      console.log(`  [${memory.id}] (score: ${memory.decay_score.toFixed(2)}) ${memory.content}`);
+      const matchedSymbols = Array.isArray(memory.symbol_links)
+        ? memory.symbol_links.filter((symbol: string) => fileSymbols.has(symbol))
+        : [];
+      const symbolSuffix = matchedSymbols.length > 0 ? ` (via symbol: ${matchedSymbols.join(", ")})` : "";
+      console.log(
+        `  [${memory.id}] (score: ${memory.decay_score.toFixed(2)}) ${memory.content}${symbolSuffix}`
+      );
     }
     console.log("");
   }
@@ -3725,6 +4264,7 @@ async function cmdSessionEnd(project: string, input: Omit<SessionEndInput, "proj
   }
 
   if (input.files.some(isCodeFile)) {
+    const { analyzeCodebase } = await import("./ast-index.js");
     analyzeCodebase(process.cwd());
   }
 
@@ -3833,12 +4373,219 @@ const EDITOR_STATUS_CHECKS: { name: string; isRegistered: (homeDir: string) => b
   },
 ];
 
-async function cmdStatus(project: string): Promise<void> {
+// --- cm brief ----------------------------------------------------------
+
+function briefListOrNone(items: string[]): string[] {
+  if (items.length === 0) return ["None."];
+  return items.map((item) => `- ${item}`);
+}
+
+// Phase 2, Item 7: a structured, skimmable onboarding doc for a new agent
+// or teammate — distinct from `cm start`'s decay-ranked, budget-capped
+// dump: every section here is a fixed slice of memory (top 5 decisions,
+// ALL constraints/gotchas, not a token-budget cutoff), so the brief
+// doesn't silently shrink as a project accumulates memories.
+async function cmdBrief(project: string, outputFile: string | null, jsonMode = false): Promise<void> {
+  const { data, error } = await supabase
+    .from("memories")
+    .select("*")
+    .eq("project", project)
+    .eq("resolved", false)
+    .eq("suggested", false)
+    .is("deleted_at", null);
+  if (error) fail(`Failed to load memories: ${error.message}`);
+  const memories = data ?? [];
+
+  const { data: fixData, error: fixError } = await supabase
+    .from("execution_log")
+    .select("problem, solution")
+    .eq("project", project)
+    .eq("resolved", false)
+    .order("created_at", { ascending: false })
+    .limit(5);
+  if (fixError) fail(`Failed to load execution log: ${fixError.message}`);
+  const fixes = fixData ?? [];
+
+  const config = readStackmemConfig();
+
+  const stackMemories = memories.filter((m) => /^tech stack:/i.test(m.content));
+
+  const decisions = memories
+    .filter((m) => m.type === "decision")
+    .map((m) => ({
+      ...m,
+      decay_score: computeDecayScore(
+        parseUtcDate(m.created_at),
+        m.access_count ?? 0,
+        m.pinned ?? false,
+        config.decayLambda
+      ),
+    }))
+    .sort((a, b) => b.decay_score - a.decay_score)
+    .slice(0, 5);
+
+  const constraints = memories.filter((m) => m.type === "constraint");
+  const gotchas = memories.filter((m) => m.type === "gotcha");
+  const openTodos = memories.filter((m) => m.type === "discovery" && /TODO/i.test(m.content));
+
+  if (jsonMode) {
+    const briefData = {
+      project,
+      generated: new Date().toISOString().slice(0, 10),
+      stack: stackMemories.map((m) => m.content),
+      key_decisions: decisions.map((m) => m.content),
+      active_constraints: constraints.map((m) => m.content),
+      known_gotchas: gotchas.map((m) => m.content),
+      recent_fixes: fixes.map((f) => ({ problem: f.problem, solution: f.solution })),
+      open_todos: openTodos.map((m) => m.content),
+    };
+    const jsonOutput = JSON.stringify(briefData, null, 2);
+    if (outputFile) {
+      nodeFs.writeFileSync(outputFile, jsonOutput + "\n", "utf-8");
+      console.log(`Wrote brief to ${outputFile}`);
+    } else {
+      console.log(jsonOutput);
+    }
+    return;
+  }
+
+  const lines: string[] = [
+    `# Project Brief: ${project}`,
+    `Generated: ${new Date().toISOString().slice(0, 10)}`,
+    "",
+    "## Stack",
+    ...briefListOrNone(stackMemories.map((m) => m.content)),
+    "",
+    "## Key Decisions",
+    ...briefListOrNone(decisions.map((m) => m.content)),
+    "",
+    "## Active Constraints",
+    ...briefListOrNone(constraints.map((m) => m.content)),
+    "",
+    "## Known Gotchas",
+    ...briefListOrNone(gotchas.map((m) => m.content)),
+    "",
+    "## Recent Fixes",
+    ...briefListOrNone(fixes.map((f) => `${f.problem} → ${f.solution ?? "(pending)"}`)),
+    "",
+    "## Open TODOs",
+    ...briefListOrNone(openTodos.map((m) => m.content)),
+    "",
+    "---",
+    `Run 'cm start ${project}' for full context.`,
+  ];
+
+  const output = lines.join("\n");
+
+  if (outputFile) {
+    nodeFs.writeFileSync(outputFile, output + "\n", "utf-8");
+    console.log(`Wrote brief to ${outputFile}`);
+  } else {
+    console.log(output);
+  }
+}
+
+// --- cm log --------------------------------------------------------------
+
+function formatLogDate(date: Date): string {
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+interface LogEntry {
+  date: Date;
+  label: string;
+  text: string;
+}
+
+const DEFAULT_LOG_LIMIT = 20;
+
+// Phase 2, Item 8: a reverse-chronological timeline mixing memories and
+// fixes — distinct from `cm start`'s decay-ranked view, this is purely
+// "what happened, in order," for scanning a project's recent history at
+// a glance. --type "fix" is a sentinel outside MEMORY_TYPES meaning "only
+// fixes, no memories" — fixes have no `type` column to filter by
+// otherwise, so there'd be no way to isolate them from this view.
+async function cmdLog(
+  project: string,
+  limit: number,
+  typeFilter: string | null,
+  jsonMode = false
+): Promise<void> {
+  const includeMemories = typeFilter !== "fix";
+  const includeFixes = typeFilter === null || typeFilter === "fix";
+
+  const entries: LogEntry[] = [];
+
+  if (includeMemories) {
+    const { data: memoryData, error: memoryError } = await supabase
+      .from("memories")
+      .select("type, content, created_at")
+      .eq("project", project)
+      .eq("resolved", false)
+      .eq("suggested", false)
+      .is("deleted_at", null);
+    if (memoryError) fail(`Failed to load memories: ${memoryError.message}`);
+
+    for (const memory of memoryData ?? []) {
+      if (typeFilter !== null && memory.type !== typeFilter) continue;
+      entries.push({ date: parseUtcDate(memory.created_at), label: memory.type, text: memory.content });
+    }
+  }
+
+  if (includeFixes) {
+    const { data: fixData, error: fixError } = await supabase
+      .from("execution_log")
+      .select("problem, solution, created_at")
+      .eq("project", project)
+      .eq("resolved", false);
+    if (fixError) fail(`Failed to load execution log: ${fixError.message}`);
+
+    for (const fix of fixData ?? []) {
+      entries.push({
+        date: parseUtcDate(fix.created_at),
+        label: "fix",
+        text: `${fix.problem} → ${fix.solution ?? "(pending)"}`,
+      });
+    }
+  }
+
+  entries.sort((a, b) => b.date.getTime() - a.date.getTime());
+  const limited = entries.slice(0, limit);
+
+  if (jsonMode) {
+    console.log(
+      JSON.stringify(
+        { project, entries: limited.map((e) => ({ date: e.date.toISOString(), label: e.label, text: e.text })) },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const header = `stackmem log for '${project}'`;
+  console.log(header);
+  console.log("━".repeat(header.length));
+
+  if (limited.length === 0) {
+    console.log("No entries found.");
+    return;
+  }
+
+  for (const entry of limited) {
+    const dateStr = formatLogDate(entry.date).padEnd(7);
+    const labelStr = `[${entry.label}]`.padEnd(14);
+    console.log(`${dateStr}${labelStr}${entry.text}`);
+  }
+}
+
+async function cmdStatus(project: string, jsonMode = false): Promise<void> {
   const { count: totalCount, error: totalError } = await supabase
     .from("memories")
     .select("id", { count: "exact", head: true })
     .eq("project", project)
-    .eq("resolved", false);
+    .eq("resolved", false)
+    .is("deleted_at", null);
   if (totalError) fail(`Failed to load memory count: ${totalError.message}`);
 
   const { count: pinnedCount, error: pinnedError } = await supabase
@@ -3846,7 +4593,8 @@ async function cmdStatus(project: string): Promise<void> {
     .select("id", { count: "exact", head: true })
     .eq("project", project)
     .eq("resolved", false)
-    .eq("pinned", true);
+    .eq("pinned", true)
+    .is("deleted_at", null);
   if (pinnedError) fail(`Failed to load pinned count: ${pinnedError.message}`);
 
   const { count: suggestedCount, error: suggestedError } = await supabase
@@ -3854,7 +4602,8 @@ async function cmdStatus(project: string): Promise<void> {
     .select("id", { count: "exact", head: true })
     .eq("project", project)
     .eq("resolved", false)
-    .eq("suggested", true);
+    .eq("suggested", true)
+    .is("deleted_at", null);
   if (suggestedError) fail(`Failed to load suggested count: ${suggestedError.message}`);
 
   const { count: fixesCount, error: fixesError } = await supabase
@@ -3868,6 +4617,7 @@ async function cmdStatus(project: string): Promise<void> {
     .from("memories")
     .select("content, created_at")
     .eq("project", project)
+    .is("deleted_at", null)
     .order("created_at", { ascending: false })
     .limit(1);
   if (lastCaptureError) fail(`Failed to load last capture: ${lastCaptureError.message}`);
@@ -3892,13 +4642,42 @@ async function cmdStatus(project: string): Promise<void> {
   const homeDir = nodeOs.homedir();
   const registeredEditors = EDITOR_STATUS_CHECKS.filter((e) => e.isRegistered(homeDir)).map((e) => e.name);
 
+  const budgetSource =
+    config.modelContextWindow != null
+      ? `15% of modelContextWindow ${config.modelContextWindow}`
+      : usesCustomBudget
+        ? "from .stackmem.json"
+        : "default";
+
+  if (jsonMode) {
+    const lastCapture = (lastCaptureRows ?? [])[0] ?? null;
+    console.log(
+      JSON.stringify(
+        {
+          project,
+          memories: { total: totalCount ?? 0, pinned: pinnedCount ?? 0, suggested: suggestedCount ?? 0 },
+          fixes: fixesCount ?? 0,
+          token_budget: { value: effectiveTokenBudget(config), source: budgetSource },
+          last_capture: lastCapture,
+          hook: hookOk,
+          mcp: mcpOk,
+          backend: backendOk,
+          registered_editors: registeredEditors,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
   console.log(`stackmem status for "${project}"`);
   console.log("━".repeat(27));
   console.log(
     `Memories:     ${totalCount ?? 0} total (${pinnedCount ?? 0} pinned, ${suggestedCount ?? 0} suggested)`
   );
   console.log(`Fixes:        ${fixesCount ?? 0} recorded`);
-  console.log(`Token budget: ${config.tokenBudget} (${usesCustomBudget ? "from .stackmem.json" : "default"})`);
+  console.log(`Token budget: ${effectiveTokenBudget(config)} (${budgetSource})`);
 
   const lastCapture = (lastCaptureRows ?? [])[0];
   if (lastCapture) {
@@ -3920,21 +4699,40 @@ async function cmdStatus(project: string): Promise<void> {
   );
 }
 
-async function cmdDoctor(fix: boolean) {
+interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  message: string;
+  fixed?: boolean;
+}
+
+async function cmdDoctor(fix: boolean, jsonMode = false) {
   let issues = 0;
   const project = readProjectFromFile();
+  const checks: DoctorCheck[] = [];
+  // Suppressed (not skipped) in JSON mode — every check still runs and
+  // --fix still performs its remediation, only the per-line prose is
+  // dropped so the JSON output isn't interleaved with it.
+  const print = (message: string) => {
+    if (!jsonMode) console.log(message);
+  };
 
   // 1. Backend connection
   const backendOk = await verifyBackendConnection(project ?? "");
   if (backendOk) {
-    console.log("✓ Backend connection verified");
+    print("✓ Backend connection verified");
+    checks.push({ name: "backend", ok: true, message: "Backend connection verified" });
   } else {
-    console.log("✗ Backend connection failed — check your network");
+    print("✗ Backend connection failed — check your network");
     issues++;
+    const message = "Backend connection failed — check your network";
     if (fix) {
-      console.log(
+      print(
         "Could not auto-fix: backend connection — check your network and Supabase status, then re-run 'cm doctor'."
       );
+      checks.push({ name: "backend", ok: false, message, fixed: false });
+    } else {
+      checks.push({ name: "backend", ok: false, message });
     }
   }
 
@@ -3942,46 +4740,60 @@ async function cmdDoctor(fix: boolean) {
   const claudeConfigPath = getClaudeConfigPath();
   const mcpRegistered = isMcpRegistered(claudeConfigPath);
   if (mcpRegistered) {
-    console.log("✓ MCP server registered with Claude Code");
+    print("✓ MCP server registered with Claude Code");
+    checks.push({ name: "mcp", ok: true, message: "MCP server registered with Claude Code" });
   } else {
-    console.log("✗ MCP server not registered — run 'cm init <project> .'");
+    print("✗ MCP server not registered — run 'cm init <project> .'");
     issues++;
+    const message = "MCP server not registered — run 'cm init <project> .'";
     if (fix) {
       registerMcpServer(DIST_INDEX_PATH, claudeConfigPath);
       if (isMcpRegistered(claudeConfigPath)) {
-        console.log("Fixed: MCP server registration");
+        print("Fixed: MCP server registration");
         issues--;
+        checks.push({ name: "mcp", ok: false, message, fixed: true });
       } else {
-        console.log("Could not auto-fix: MCP server registration");
+        print("Could not auto-fix: MCP server registration");
+        checks.push({ name: "mcp", ok: false, message, fixed: false });
       }
+    } else {
+      checks.push({ name: "mcp", ok: false, message });
     }
   }
 
   // 3. Project file
   if (project) {
-    console.log(`✓ Project file found: ${project}`);
+    print(`✓ Project file found: ${project}`);
+    checks.push({ name: "project_file", ok: true, message: `Project file found: ${project}` });
   } else {
-    console.log("✗ No .stackmem found — run 'cm init <project> .'");
+    print("✗ No .stackmem found — run 'cm init <project> .'");
     issues++;
+    const message = "No .stackmem found — run 'cm init <project> .'";
     if (fix) {
-      console.log("Could not auto-fix: .stackmem file — run 'cm init <project> .'");
+      print("Could not auto-fix: .stackmem file — run 'cm init <project> .'");
+      checks.push({ name: "project_file", ok: false, message, fixed: false });
+    } else {
+      checks.push({ name: "project_file", ok: false, message });
     }
   }
 
   // 4. Git hook
   const gitDir = nodePath.join(process.cwd(), ".git");
   if (!nodeFs.existsSync(gitDir)) {
-    console.log("✗ No git repo found in current directory");
+    print("✗ No git repo found in current directory");
     issues++;
+    checks.push({ name: "git_hook", ok: false, message: "No git repo found in current directory" });
   } else {
     const hooksDir = nodePath.join(gitDir, "hooks");
     const hookPath = nodePath.join(hooksDir, "post-commit");
 
     if (isHookExecutable(hookPath)) {
-      console.log("✓ Git hook installed");
+      print("✓ Git hook installed");
+      checks.push({ name: "git_hook", ok: true, message: "Git hook installed" });
     } else {
-      console.log("✗ Git hook not installed — run 'cm init <project> .'");
+      print("✗ Git hook not installed — run 'cm init <project> .'");
       issues++;
+      const message = "Git hook not installed — run 'cm init <project> .'";
       if (fix) {
         const codingMemoryDir = nodePath.join(process.cwd(), ".coding-memory");
         nodeFs.mkdirSync(codingMemoryDir, { recursive: true });
@@ -3992,42 +4804,59 @@ async function cmdDoctor(fix: boolean) {
         }
 
         if (isHookExecutable(hookPath)) {
-          console.log("Fixed: git hook");
+          print("Fixed: git hook");
           issues--;
+          checks.push({ name: "git_hook", ok: false, message, fixed: true });
         } else {
-          console.log("Could not auto-fix: git hook");
+          print("Could not auto-fix: git hook");
+          checks.push({ name: "git_hook", ok: false, message, fixed: false });
         }
+      } else {
+        checks.push({ name: "git_hook", ok: false, message });
       }
     }
   }
 
   // 5. Memory count
   let hasMemories = false;
+  let memoryCount = 0;
   if (project) {
     const { count, error } = await supabase
       .from("memories")
       .select("id", { count: "exact", head: true })
       .eq("project", project)
-      .eq("resolved", false);
+      .eq("resolved", false)
+      .is("deleted_at", null);
 
-    hasMemories = !error && (count ?? 0) > 0;
+    memoryCount = count ?? 0;
+    hasMemories = !error && memoryCount > 0;
     if (hasMemories) {
-      console.log(`✓ ${count} memories stored for "${project}"`);
+      print(`✓ ${count} memories stored for "${project}"`);
+      checks.push({ name: "memories", ok: true, message: `${count} memories stored for "${project}"` });
     }
   }
   if (!hasMemories) {
-    console.log(`✗ No memories yet — make a commit to start capturing`);
+    print(`✗ No memories yet — make a commit to start capturing`);
     issues++;
+    const message = "No memories yet — make a commit to start capturing";
     if (fix) {
-      console.log("Could not auto-fix: memories — make a commit to start capturing");
+      print("Could not auto-fix: memories — make a commit to start capturing");
+      checks.push({ name: "memories", ok: false, message, fixed: false });
+    } else {
+      checks.push({ name: "memories", ok: false, message });
     }
   }
 
   if (process.platform === "win32") {
-    console.log("");
-    console.log(
+    print("");
+    print(
       "Note: on Windows, the git hook is installed as a native .cmd wrapper rather than a #!/bin/sh script. If a pre-existing hook was chained and it isn't itself a .cmd/.bat/.ps1 script, it may not run correctly through the wrapper — check .git/hooks/post-commit if automated captures seem to be missing."
     );
+  }
+
+  if (jsonMode) {
+    console.log(JSON.stringify({ project, issues, checks }, null, 2));
+    return;
   }
 
   console.log("");
@@ -4046,6 +4875,7 @@ async function cmdUndo(project: string) {
     .select("*")
     .eq("project", project)
     .eq("resolved", false)
+    .is("deleted_at", null)
     .order("created_at", { ascending: false })
     .limit(1);
 
@@ -4078,7 +4908,8 @@ async function cmdExport(project: string, filename?: string) {
     .from("memories")
     .select("*")
     .eq("project", project)
-    .eq("resolved", false);
+    .eq("resolved", false)
+    .is("deleted_at", null);
 
   if (memoriesError) fail(`Failed to load memories: ${memoriesError.message}`);
 
@@ -4139,6 +4970,14 @@ async function cmdImport(project: string, filename: string) {
   // memory_links are intentionally skipped — they get rebuilt by semantic
   // linking the next time cm save runs against the imported memories.
 
+  // Every column from cmdExport's `select("*")` except `id` (a new row
+  // gets a new id) and `device_id` (must be the importing device's own
+  // identity — RLS's WITH CHECK would reject an insert carrying someone
+  // else's device_id anyway). Preserving the rest is the whole point of
+  // export/import as a backup/restore round-trip, including columns
+  // added after export was first written (stale_reason, symbol_links,
+  // deleted_at) — a field simply absent from an older export file is
+  // undefined here and Postgres applies its normal column default.
   let importedCount = 0;
   for (const memory of memories) {
     const { error } = await supabase.from("memories").insert({
@@ -4146,6 +4985,20 @@ async function cmdImport(project: string, filename: string) {
       type: memory.type,
       content: memory.content,
       device_id: getDeviceId(),
+      resolved: memory.resolved ?? false,
+      access_count: memory.access_count ?? 0,
+      created_at: memory.created_at,
+      commit_sha: memory.commit_sha ?? null,
+      file_paths: memory.file_paths ?? null,
+      author: memory.author ?? null,
+      source: memory.source ?? "manual",
+      confidence: memory.confidence ?? 1.0,
+      pinned: memory.pinned ?? false,
+      suggested: memory.suggested ?? false,
+      repo_url: memory.repo_url ?? null,
+      stale_reason: memory.stale_reason ?? null,
+      symbol_links: memory.symbol_links ?? null,
+      deleted_at: memory.deleted_at ?? null,
     });
     if (!error) importedCount++;
   }
@@ -4157,6 +5010,8 @@ async function cmdImport(project: string, filename: string) {
       solution: entry.solution ?? null,
       resolved: entry.resolved ?? false,
       device_id: getDeviceId(),
+      created_at: entry.created_at,
+      problem_fingerprint: entry.problem_fingerprint ?? null,
     });
   }
 
@@ -4234,6 +5089,124 @@ async function cmdUninstall(project: string, targetPath: string) {
   console.log(`stackmem uninstalled from ${project}.`);
 }
 
+// --- upgrade notifier ------------------------------------------------------
+
+// Phase 2, Item 11: checks npm for a newer stackmem release once per day,
+// cached in ~/.stackmem-version-check. The network call is fire-and-forget
+// (never awaited) so a slow or offline registry can never add latency to
+// a command — this invocation only ever shows the banner from YESTERDAY's
+// cached result, and kicks off a fresh background check for next time.
+const VERSION_CHECK_PATH = nodePath.join(nodeOs.homedir(), ".stackmem-version-check");
+const VERSION_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const NPM_REGISTRY_URL = "https://registry.npmjs.org/stackmem/latest";
+
+interface VersionCheckCache {
+  lastChecked: string;
+  latestVersion: string;
+}
+
+function readVersionCheckCache(): VersionCheckCache | null {
+  try {
+    const parsed = JSON.parse(nodeFs.readFileSync(VERSION_CHECK_PATH, "utf-8"));
+    if (typeof parsed.lastChecked === "string" && typeof parsed.latestVersion === "string") {
+      return parsed;
+    }
+  } catch {
+    // No cache yet, or it's corrupt — treated as "never checked" below.
+  }
+  return null;
+}
+
+function writeVersionCheckCache(latestVersion: string): void {
+  try {
+    const cache: VersionCheckCache = { lastChecked: new Date().toISOString(), latestVersion };
+    nodeFs.writeFileSync(VERSION_CHECK_PATH, JSON.stringify(cache), "utf-8");
+  } catch {
+    // Not writable — skip silently, next invocation just retries.
+  }
+}
+
+function getInstalledVersion(): string {
+  try {
+    const pkgPath = nodePath.join(nodePath.dirname(CLI_PATH), "..", "package.json");
+    const pkg = JSON.parse(nodeFs.readFileSync(pkgPath, "utf-8"));
+    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+function isNewerVersion(candidate: string, current: string): boolean {
+  const candidateParts = candidate.split(".").map(Number);
+  const currentParts = current.split(".").map(Number);
+  for (let i = 0; i < Math.max(candidateParts.length, currentParts.length); i++) {
+    const a = candidateParts[i] ?? 0;
+    const b = currentParts[i] ?? 0;
+    if (a > b) return true;
+    if (a < b) return false;
+  }
+  return false;
+}
+
+// Spawned fully detached (not just an un-awaited promise): an in-process
+// fetch would keep this process's event loop alive until the network
+// call settles, adding seconds of real wall-clock delay to every command
+// whenever the daily cache is stale — measured ~4.6s on `cm help` before
+// this was detached. A separate process can take however long it needs
+// without the parent (what the user is actually waiting on) exiting a
+// moment later than it otherwise would. stdio: "ignore" + unref() means
+// the parent neither waits on nor is kept alive by the child.
+function refreshVersionCheckInBackground(): void {
+  const checkScript = `
+    const https = require("node:https");
+    const fs = require("node:fs");
+    const req = https.get(${JSON.stringify(NPM_REGISTRY_URL)}, { timeout: 3000, headers: { "user-agent": "stackmem-update-check" } }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(body);
+          if (typeof data.version === "string") {
+            fs.writeFileSync(${JSON.stringify(VERSION_CHECK_PATH)}, JSON.stringify({ lastChecked: new Date().toISOString(), latestVersion: data.version }));
+          }
+        } catch {}
+      });
+    });
+    req.on("error", () => {});
+    req.on("timeout", () => req.destroy());
+  `;
+
+  try {
+    const child = spawn(process.execPath, ["-e", checkScript], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  } catch {
+    // Couldn't spawn — skip silently, next invocation just retries.
+  }
+}
+
+function maybePrintUpdateBanner(): void {
+  const cache = readVersionCheckCache();
+
+  if (cache) {
+    const installedVersion = getInstalledVersion();
+    if (isNewerVersion(cache.latestVersion, installedVersion)) {
+      console.log("");
+      console.log("─".repeat(35));
+      console.log(`  Update available: ${installedVersion} → ${cache.latestVersion}`);
+      console.log("  Run: npm install -g stackmem");
+      console.log("─".repeat(35));
+    }
+
+    const cacheAgeMs = Date.now() - new Date(cache.lastChecked).getTime();
+    if (cacheAgeMs < VERSION_CHECK_INTERVAL_MS) return;
+  }
+
+  refreshVersionCheckInBackground();
+}
+
 // --- main --------------------------------------------------------------
 
 async function main() {
@@ -4242,16 +5215,17 @@ async function main() {
   switch (command) {
     case "start": {
       const { localMode, rest: withoutLocal } = extractLocalFlag(args);
-      const hookIndex = withoutLocal.indexOf("--hook");
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(withoutLocal);
+      const hookIndex = withoutJson.indexOf("--hook");
       const hookMode = hookIndex !== -1;
       const positional = hookMode
-        ? [...withoutLocal.slice(0, hookIndex), ...withoutLocal.slice(hookIndex + 1)]
-        : withoutLocal;
+        ? [...withoutJson.slice(0, hookIndex), ...withoutJson.slice(hookIndex + 1)]
+        : withoutJson;
 
       const split = splitOptionalProject(positional, 0);
       if (!split) usage();
       const project = requireProject(split.project);
-      await cmdStart(project, hookMode, localMode);
+      await cmdStart(project, hookMode, localMode, jsonMode);
       break;
     }
     case "save": {
@@ -4292,7 +5266,7 @@ async function main() {
       }
 
       if (type !== undefined && !MEMORY_TYPES.includes(type as MemoryType)) {
-        fail(`Invalid memory type '${type}'. Valid types: decision, constraint, discovery, rejection.`);
+        fail(`Invalid memory type '${type}'. Valid types: ${MEMORY_TYPES_LIST}.`);
       }
 
       if (!type || rest.length === 0) usage();
@@ -4321,6 +5295,12 @@ async function main() {
       await cmdCheckCommit(project, commitSha);
       break;
     }
+    case "flag-stale": {
+      const [project, matchType, value, reason] = args;
+      if (!project || !matchType || !value || !reason) usage();
+      await cmdFlagStale(project, matchType, value, reason);
+      break;
+    }
     case "fix": {
       const { localMode, rest: withoutLocal } = extractLocalFlag(args);
       const split = splitOptionalProject(withoutLocal, 2);
@@ -4340,10 +5320,11 @@ async function main() {
     }
     case "search": {
       const { localMode, rest: withoutLocal } = extractLocalFlag(args);
-      const split = splitProjectFromVariadic(withoutLocal);
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(withoutLocal);
+      const split = splitProjectFromVariadic(withoutJson);
       const project = requireProject(split.project);
       if (split.rest.length === 0) usage();
-      await cmdSearch(project, split.rest.join(" "), localMode);
+      await cmdSearch(project, split.rest.join(" "), localMode, jsonMode);
       break;
     }
     case "resolve": {
@@ -4393,12 +5374,21 @@ async function main() {
       await cmdDelete(project, memoryId);
       break;
     }
-    case "inspect": {
+    case "restore": {
       const split = splitOptionalProject(args, 1);
       if (!split) usage();
       const project = requireProject(split.project);
       const [memoryId] = split.rest;
-      await cmdInspect(project, memoryId);
+      await cmdRestore(project, memoryId);
+      break;
+    }
+    case "inspect": {
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const split = splitOptionalProject(withoutJson, 1);
+      if (!split) usage();
+      const project = requireProject(split.project);
+      const [memoryId] = split.rest;
+      await cmdInspect(project, memoryId, jsonMode);
       break;
     }
     case "compress": {
@@ -4468,11 +5458,13 @@ async function main() {
     }
     case "context": {
       const { localMode, rest: withoutLocal } = extractLocalFlag(args);
-      const hookIndex = withoutLocal.indexOf("--hook");
+      const modelFlag = extractValueFlag(withoutLocal, "--model");
+      const withoutModelFlag = modelFlag.rest;
+      const hookIndex = withoutModelFlag.indexOf("--hook");
       const hookMode = hookIndex !== -1;
       const withoutHookFlag = hookMode
-        ? [...withoutLocal.slice(0, hookIndex), ...withoutLocal.slice(hookIndex + 1)]
-        : withoutLocal;
+        ? [...withoutModelFlag.slice(0, hookIndex), ...withoutModelFlag.slice(hookIndex + 1)]
+        : withoutModelFlag;
 
       const split = splitProjectFromVariadic(withoutHookFlag);
       const project = requireProject(split.project);
@@ -4480,14 +5472,15 @@ async function main() {
       // user-typed task to pass) — interactive use still requires one.
       if (split.rest.length === 0 && !hookMode) usage();
       const task = split.rest.length > 0 ? split.rest.join(" ") : null;
-      await cmdContext(project, task, hookMode, localMode);
+      await cmdContext(project, task, hookMode, localMode, modelFlag.value);
       break;
     }
     case "why": {
-      const split = splitProjectFromVariadic(args);
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const split = splitProjectFromVariadic(withoutJson);
       const project = requireProject(split.project);
       if (split.rest.length === 0) usage();
-      await cmdWhy(project, split.rest.join(" "));
+      await cmdWhy(project, split.rest.join(" "), jsonMode);
       break;
     }
     case "session-end": {
@@ -4495,15 +5488,50 @@ async function main() {
       break;
     }
     case "doctor": {
-      const fix = args.includes("--fix");
-      await cmdDoctor(fix);
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const fix = withoutJson.includes("--fix");
+      await cmdDoctor(fix, jsonMode);
       break;
     }
     case "status": {
-      const split = splitProjectFromVariadic(args);
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const split = splitProjectFromVariadic(withoutJson);
       if (split.rest.length > 0) usage();
       const project = requireProject(split.project);
-      await cmdStatus(project);
+      await cmdStatus(project, jsonMode);
+      break;
+    }
+    case "brief": {
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const outputFlag = extractValueFlag(withoutJson, "--output");
+      const split = splitProjectFromVariadic(outputFlag.rest);
+      if (split.rest.length > 0) usage();
+      const project = requireProject(split.project);
+      await cmdBrief(project, outputFlag.value, jsonMode);
+      break;
+    }
+    case "log": {
+      const { jsonMode, rest: withoutJson } = extractJsonFlag(args);
+      const limitFlag = extractValueFlag(withoutJson, "--limit");
+      const typeFlag = extractValueFlag(limitFlag.rest, "--type");
+      const split = splitProjectFromVariadic(typeFlag.rest);
+      if (split.rest.length > 0) usage();
+      const project = requireProject(split.project);
+
+      let limit = DEFAULT_LOG_LIMIT;
+      if (limitFlag.value !== null) {
+        const parsed = Number(limitFlag.value);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          fail(`Invalid --limit '${limitFlag.value}'. Must be a positive integer.`);
+        }
+        limit = parsed;
+      }
+
+      if (typeFlag.value !== null && typeFlag.value !== "fix" && !MEMORY_TYPES.includes(typeFlag.value as MemoryType)) {
+        fail(`Invalid --type '${typeFlag.value}'. Valid types: fix, ${MEMORY_TYPES_LIST}.`);
+      }
+
+      await cmdLog(project, limit, typeFlag.value, jsonMode);
       break;
     }
     case "undo": {
@@ -4566,12 +5594,27 @@ async function main() {
       }
       break;
     }
+    case "completions": {
+      const [shell] = args;
+      if (!shell) usage();
+      const script = buildCompletionScript(shell);
+      if (!script) fail(`Unsupported shell '${shell}'. Valid shells: bash, zsh, fish.`);
+      console.log(script);
+      break;
+    }
     case "help": {
       cmdHelp();
       break;
     }
     default:
       usage();
+  }
+
+  // Never printed alongside --json (would corrupt JSON piped into a
+  // script) or --hook (that output is injected straight into a Claude
+  // Code hook's context, not meant for a human-facing banner).
+  if (!args.includes("--json") && !args.includes("--hook")) {
+    maybePrintUpdateBanner();
   }
 }
 
