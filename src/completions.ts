@@ -22,6 +22,7 @@ export const COMPLETION_COMMANDS: CompletionCommand[] = [
   { name: "review", flags: ["--project"] },
   { name: "edit", flags: [] },
   { name: "delete", flags: [] },
+  { name: "restore", flags: [] },
   { name: "inspect", flags: ["--json"] },
   { name: "compress", flags: [] },
   { name: "init", flags: ["--config", "--wizard"] },

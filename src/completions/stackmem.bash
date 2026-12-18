@@ -6,7 +6,7 @@ _stackmem_complete() {
   cmd="${COMP_WORDS[1]}"
 
   if [ "$COMP_CWORD" -eq 1 ]; then
-    COMPREPLY=($(compgen -W "start save fix analyze search resolve pin unpin review edit delete inspect compress init uninstall link login open purge sync context why session-end doctor status brief log undo export import telemetry completions help" -- "$cur"))
+    COMPREPLY=($(compgen -W "start save fix analyze search resolve pin unpin review edit delete restore inspect compress init uninstall link login open purge sync context why session-end doctor status brief log undo export import telemetry completions help" -- "$cur"))
     return
   fi
 
@@ -27,6 +27,7 @@ _stackmem_complete() {
     review) COMPREPLY=($(compgen -W "--project" -- "$cur")) ;;
     edit) COMPREPLY=($(compgen -W "" -- "$cur")) ;;
     delete) COMPREPLY=($(compgen -W "" -- "$cur")) ;;
+    restore) COMPREPLY=($(compgen -W "" -- "$cur")) ;;
     inspect) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     compress) COMPREPLY=($(compgen -W "" -- "$cur")) ;;
     init) COMPREPLY=($(compgen -W "--config --wizard" -- "$cur")) ;;

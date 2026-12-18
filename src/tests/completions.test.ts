@@ -29,6 +29,26 @@ test("every command's static entry in usage() has a matching completions.ts entr
   }
 });
 
+// The reverse direction of the test above: every dispatch case in cli.ts's
+// switch statement (the actual, authoritative list of user-facing
+// subcommands) has a matching COMPLETION_COMMANDS entry. "restore" shipped
+// without one for a while — this test exists specifically so a future
+// command can't slip through the same way without tab-completion for it.
+test("every case in cli.ts's dispatch switch has a matching completions.ts entry", () => {
+  const cliSource = fs.readFileSync(path.join(REPO_ROOT, "src", "cli.ts"), "utf-8");
+  const INTERNAL_COMMANDS = new Set(["check-commit", "flag-stale"]);
+  const completionNames = new Set(COMPLETION_COMMANDS.map((c) => c.name));
+
+  const dispatchNames = Array.from(cliSource.matchAll(/^\s*case "([a-z-]+)":/gm), (m) => m[1]).filter(
+    (name) => !INTERNAL_COMMANDS.has(name)
+  );
+
+  assert.ok(dispatchNames.length > 0, "expected to find at least one dispatch case in cli.ts");
+  for (const name of dispatchNames) {
+    assert.ok(completionNames.has(name), `expected COMPLETION_COMMANDS to include "${name}"`);
+  }
+});
+
 test("the static src/completions/*.{bash,zsh,fish} files match the generator's current output", () => {
   const files: Array<[string, () => string]> = [
     ["stackmem.bash", buildBashCompletion],

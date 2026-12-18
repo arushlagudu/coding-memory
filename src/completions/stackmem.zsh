@@ -15,6 +15,7 @@ _stackmem() {
     'review:stackmem review'
     'edit:stackmem edit'
     'delete:stackmem delete'
+    'restore:stackmem restore'
     'inspect:stackmem inspect'
     'compress:stackmem compress'
     'init:stackmem init'
@@ -61,6 +62,7 @@ _stackmem() {
       review) _values 'flag' '--project' ;;
       edit) _values 'flag' '' ;;
       delete) _values 'flag' '' ;;
+      restore) _values 'flag' '' ;;
       inspect) _values 'flag' '--json' ;;
       compress) _values 'flag' '' ;;
       init) _values 'flag' '--config' '--wizard' ;;
