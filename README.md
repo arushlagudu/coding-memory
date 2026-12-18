@@ -44,7 +44,7 @@ Four layers, each feeding the next:
 - **Capture** — a git post-commit hook saves memories automatically on every commit: removed dependencies, new config files, auth-related files, TODOs, schema changes, and the commit message itself when it's substantive. No manual annotation — see Benchmark results below for the current automation rate.
 - **Semantic organization** — hybrid containment-trigram scoring deduplicates new memories against existing ones, links related memories bidirectionally, and resolves contradictions ("we switched from X to Y") automatically.
 - **Temporal ranking** — an exponential decay score ranks memories by recency and access frequency, then a 2000-token budget decides what actually gets injected.
-- **Delivery** — an MCP server, a 34-command CLI, and the Memory Vault web dashboard all read from the same store and deliver it back into every new session.
+- **Delivery** — an MCP server, a full-featured CLI (see CLI commands below for the complete list), and the Memory Vault web dashboard all read from the same store and deliver it back into every new session.
 
 ## Claude Code (automatic)
 
