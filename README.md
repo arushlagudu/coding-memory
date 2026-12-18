@@ -149,6 +149,38 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm completions [bash\|zsh\|fish]` | Print a shell completion script to stdout. |
 | `cm help` | Show the full help message. |
 
+## MCP server
+
+The CLI is one of two ways in — `src/index.ts` runs a standalone MCP server over stdio for any client that talks MCP directly instead of shelling out to `cm`.
+
+**Tools**
+
+| Tool | Description |
+|---|---|
+| `session_start` | Load a project's unresolved memories (decay-ranked, 2000-token budget, with linked memory ids) and its 5 most recent open fixes. |
+| `save_memory` | Persist a decision, rejection, constraint, discovery, convention, gotcha, or ownership memory. Dedupes/supersedes automatically — no prompt, since there's no stdin to ask on this path. |
+| `search_past_solutions` | Search a project's recorded fixes. |
+| `record_fix` | Record a problem and its solution. |
+| `analyze_codebase` | Build the Tree-sitter AST index for a project path. |
+| `get_file_summary` | Look up the functions/classes recorded for a file in the AST index. |
+| `find_dependencies` | Look up what a file imports, from the AST index. |
+| `get_symbol_memories` | Return every memory linked to a given function/class name. |
+| `session_end` | Capture a session's errors, failed approaches, a summary decision, and auth-file touches; re-indexes the AST if code files were touched. |
+
+**Resources**
+
+| Resource | Description |
+|---|---|
+| `stackmem://project/{name}/memories` | Every unresolved memory for a project, as JSON. |
+| `stackmem://project/{name}/brief` | The same onboarding brief `cm brief` prints, as markdown. |
+
+**Prompts**
+
+| Prompt | Description |
+|---|---|
+| `remember_this` | Save a decision to stackmem. |
+| `recall_context` | Load stackmem context for a project. |
+
 ## Shell completions
 
 `cm completions` prints a tab-completion script for your shell — every subcommand, each subcommand's flags, and memory type values for `cm save`:
