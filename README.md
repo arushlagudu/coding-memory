@@ -118,7 +118,8 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm analyze [project] <path>` | Build a Tree-Sitter AST index (files, functions, classes) for the codebase. |
 | `cm search [--project <name>] <query>` | Search memories and past fixes for a project matching a query. |
 | `cm resolve [project] <memory-id>` | Mark a memory as resolved. |
-| `cm delete [project] <memory-id>` | Delete a memory and any links referencing it. |
+| `cm delete [project] <memory-id>` | Soft-delete a memory (sets `deleted_at`) — hidden from every query but recoverable with `cm restore`. Links are left alone and reappear automatically on restore. |
+| `cm restore [project] <memory-id>` | Undo `cm delete` — clears `deleted_at` on a tombstoned memory. |
 | `cm inspect [project] <memory-id>` | Show a single memory's full detail: type, content, decay score, access count, linked memories, and related fixes. |
 | `cm compress [project]` | Cluster related memories (needs 20+) and collapse clusters of 3+ into a summary memory. |
 | `cm init <project> <path>` | Install the git hook, register the MCP server, seed memories from the project scan, and write `.gitignore`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, and `.cursor/rules/stackmem.md`. |
