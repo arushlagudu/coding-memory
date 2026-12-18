@@ -121,7 +121,7 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm start [project]` | Load all unresolved memories, decay-ranked and budget-capped, grouped by type with linked memory ids. |
 | `cm save [project] <type> <content>` | Save a new memory (`decision`, `constraint`, `discovery`, or `rejection`). Links to related memories automatically; prompts on contradiction unless `--force`. |
 | `cm fix [project] <problem> <solution>` | Record a problem and its solution for future reference. |
-| `cm analyze [project] <path>` | Build a Tree-Sitter AST index (files, functions, classes) for the codebase. |
+| `cm analyze [project] <path>` | Build a Tree-sitter AST index (files, functions, classes) for the codebase. Supports TypeScript/TSX, JavaScript/JSX, Python, Go, Rust, and Java, auto-detected by file extension. |
 | `cm search [--project <name>] <query>` | Search memories and past fixes for a project matching a query. |
 | `cm resolve [project] <memory-id>` | Mark a memory as resolved. |
 | `cm delete [project] <memory-id>` | Soft-delete a memory (sets `deleted_at`) — hidden from every query but recoverable with `cm restore`. Links are left alone and reappear automatically on restore. |
@@ -167,7 +167,7 @@ The CLI is one of two ways in — `src/index.ts` runs a standalone MCP server ov
 | `save_memory` | Persist a decision, rejection, constraint, discovery, convention, gotcha, or ownership memory. Dedupes/supersedes automatically — no prompt, since there's no stdin to ask on this path. |
 | `search_past_solutions` | Search a project's recorded fixes. |
 | `record_fix` | Record a problem and its solution. |
-| `analyze_codebase` | Build the Tree-sitter AST index for a project path. |
+| `analyze_codebase` | Build the Tree-sitter AST index for a project path (TypeScript/TSX, JavaScript/JSX, Python, Go, Rust, Java). |
 | `get_file_summary` | Look up the functions/classes recorded for a file in the AST index. |
 | `find_dependencies` | Look up what a file imports, from the AST index. |
 | `get_symbol_memories` | Return every memory linked to a given function/class name. |
