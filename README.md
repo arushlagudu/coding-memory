@@ -130,7 +130,7 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm compress [project]` | Cluster related memories (needs 20+) and collapse clusters of 3+ into a summary memory. |
 | `cm init <project> <path>` | Install the git hook, register the MCP server, seed memories from the project scan, and write `.gitignore`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, and `.cursor/rules/stackmem.md`. |
 | `cm sync` | Regenerate `.cursorrules` and `.windsurfrules` from current memories and recent fixes. |
-| `cm context [--project <name>] <task>` | Return the top 5 memories most relevant to a specific task, capped at 2000 tokens. |
+| `cm context [--project <name>] <task> [--model <name>]` | Return the top 5 memories most relevant to a specific task, capped at a token budget (2000 by default, or 15% of `modelContextWindow` if set in `.stackmem.json`). `--model` uses that model's own budget for this call only — `claude-3-5-sonnet`/`claude-3-opus` (30000), `gpt-4o` (19200), `gemini-1.5-pro` (150000); an unrecognized name falls back to 2000. |
 | `cm session-end [project]` | Capture what happened in a session and extract memories, errors, and rejected approaches. |
 | `cm doctor [--fix]` | Check every integration point — backend, MCP registration, `.stackmem`, git hook, memory count — and report what's broken. With `--fix`, repair what it can automatically. |
 | `cm undo [project]` | Delete the most recently saved unresolved memory. |
@@ -231,7 +231,7 @@ New memories are also compared against everything else and linked above a lower 
 
 Relevance decays over time: `score = (1 + ln(1 + accessCount)) * exp(-0.05 * daysSinceCreated)`. Frequently accessed memories decay slower, but nothing survives forever. The 0.05 constant works out to roughly a 14-day half life.
 
-`cm start` and `cm context` cap output at 2000 tokens. They fill from the highest-ranked memory down until the next one would push past that limit.
+`cm start` and `cm context` cap output at a token budget — 2000 by default, or 15% of `modelContextWindow` if set in `.stackmem.json` (`cm context --model <name>` overrides it for that one call with a known model's own budget instead). They fill from the highest-ranked memory down until the next one would push past that limit.
 
 Past 20 unresolved memories, `cm compress` clusters related memories by hybrid score above 0.2 using union-find. Clusters of 3 or more collapse into a single summary memory.
 
