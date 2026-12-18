@@ -41,7 +41,7 @@ That's it. Open Claude Code and ask "what do you know about this project?" to ve
 
 Four layers, each feeding the next:
 
-- **Capture** — a git post-commit hook saves memories automatically on every commit: removed dependencies, new config files, auth-related files, TODOs, schema changes, and the commit message itself when it's substantive. No manual annotation. **97.9% automation rate** across stackmem's own real development history.
+- **Capture** — a git post-commit hook saves memories automatically on every commit: removed dependencies, new config files, auth-related files, TODOs, schema changes, and the commit message itself when it's substantive. No manual annotation — see Benchmark results below for the current automation rate.
 - **Semantic organization** — hybrid containment-trigram scoring deduplicates new memories against existing ones, links related memories bidirectionally, and resolves contradictions ("we switched from X to Y") automatically.
 - **Temporal ranking** — an exponential decay score ranks memories by recency and access frequency, then a 2000-token budget decides what actually gets injected.
 - **Delivery** — an MCP server, a 30-command CLI, and the Memory Vault web dashboard all read from the same store and deliver it back into every new session.
@@ -249,15 +249,17 @@ Renaming a symbol doesn't orphan its memories: `cm analyze` diffs this run's AST
 
 ## Benchmark results
 
-Measured against stackmem's own real production data — not synthetic fixtures.
+Measured against stackmem's own real production data — not synthetic fixtures. These numbers move with every commit to this repo (more memories, more links, more auto-captures), so treat them as a snapshot, not a fixed guarantee.
+
+Measured on stackmem's own project as of 2026-12-17. Reproduce with `npx tsx src/benchmark.ts`.
 
 | Metric | Result |
 |---|---|
-| Token reduction vs. full codebase dump | 99.4% (36,579 → 226 tokens) |
-| Duplicate detection F1 | 0.974 (P=1.00, R=0.95) |
-| Contradiction detection F1 | 0.947 (P=1.00, R=0.90) |
-| Semantic linking SNR | 7.8x (linked: 0.69, random: 0.09) |
-| Automation rate | 97.9% (47/48 memories auto-captured) |
+| Token reduction vs. full codebase dump | 99.1% (124,522 → 1,100 tokens) |
+| Duplicate detection F1 | 94.7% (P=1.00, R=0.90) |
+| Contradiction detection F1 | 100.0% (P=1.00, R=1.00) |
+| Semantic linking SNR | 6.5x (linked: 0.46, random: 0.07) |
+| Automation rate | 90.0% (72/80 memories auto-captured) |
 
 ## Research
 
