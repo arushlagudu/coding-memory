@@ -44,7 +44,7 @@ Four layers, each feeding the next:
 - **Capture** — a git post-commit hook saves memories automatically on every commit: removed dependencies, new config files, auth-related files, TODOs, schema changes, and the commit message itself when it's substantive. No manual annotation — see Benchmark results below for the current automation rate.
 - **Semantic organization** — hybrid containment-trigram scoring deduplicates new memories against existing ones, links related memories bidirectionally, and resolves contradictions ("we switched from X to Y") automatically.
 - **Temporal ranking** — an exponential decay score ranks memories by recency and access frequency, then a 2000-token budget decides what actually gets injected.
-- **Delivery** — an MCP server, a 30-command CLI, and the Memory Vault web dashboard all read from the same store and deliver it back into every new session.
+- **Delivery** — an MCP server, a 34-command CLI, and the Memory Vault web dashboard all read from the same store and deliver it back into every new session.
 
 ## Claude Code (automatic)
 
@@ -144,8 +144,8 @@ Or set `localOnly: true` in `.stackmem.json`.
 | `cm status [--project]` | Show a project health summary. |
 | `cm open [--project]` | Open the Memory Vault for this project in your browser. |
 | `cm purge [project] [--all]` | Delete memories for a project, or everything with `--all`. |
-| `cm link` | Link this device to your vault account. |
-| `cm login` | Authenticate via GitHub. |
+| `cm link` | Pair this device with your account in the hosted vault (prints a 6-digit code to enter at the vault's `/link` page). Per-device — run once per machine. |
+| `cm login` | Plain GitHub sign-in via the device flow, unrelated to the vault — stores a token and your GitHub username at `~/.stackmem-auth`. |
 | `cm telemetry [--enable/--disable]` | Opt in or out of anonymous usage stats. |
 | `cm init --wizard` | Interactive, guided setup. |
 | `cm init --config` | Write a `.stackmem.json` config file. |
@@ -187,6 +187,19 @@ The CLI is one of two ways in — `src/index.ts` runs a standalone MCP server ov
 | `remember_this` | Save a decision to stackmem. |
 | `recall_context` | Load stackmem context for a project. |
 
+## Staying up to date
+
+Every command checks a once-a-day cached npm lookup and prints a banner if a newer `stackmem` is out:
+
+```
+-----------------------------------
+  Update available: 1.0.29 → 1.0.30
+  Run: npm install -g stackmem
+-----------------------------------
+```
+
+The check itself runs in a detached background process — it only ever shows yesterday's cached result, so a slow or offline npm registry never adds latency to a command.
+
 ## Shell completions
 
 `cm completions` prints a tab-completion script for your shell — every subcommand, each subcommand's flags, and memory type values for `cm save`:
@@ -226,6 +239,8 @@ Memories are decisions, constraints, discoveries, and rejections, scoped to a pr
 Every save checks new content against existing memories with a **hybrid score**: 0.7 × entity containment (shared terms over the size of the smaller set) + 0.3 × character-trigram Jaccard overlap. The trigram component catches lexical near-misses that containment alone can't — e.g. `"removed dependency: node:path"` vs `"removed dependency: node:url"`, which share identical entity sets but diverge in the actual package name. Above 0.85 with no negation word, it's a duplicate and gets skipped. With a negation word like "switched" or "no longer" and a score above 0.4, it's a contradiction.
 
 `cm save` stops and asks whether to keep the old memory or replace it, unless `--force` is passed. The MCP `save_memory` tool always replaces automatically, since nothing is watching stdin on that path.
+
+The hybrid-score check above is a client-side SELECT-then-INSERT, which is inherently racy — concurrent saves of identical content can all decide "create" before any of them commits. A DB-level unique index on `(project, commit_sha)` is the backstop: content without a real commit SHA (manual/MCP saves) gets a SHA-256 hash of its own text in that column instead, so a losing race comes back as a clean "duplicate, skipped" instead of a duplicate row or a crash.
 
 New memories are also compared against everything else and linked above a lower threshold of 0.15, using the same hybrid score. `cm start` and `cm context` show those links without any manual tagging.
 
