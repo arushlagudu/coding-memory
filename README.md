@@ -229,6 +229,18 @@ Relevance decays over time: `score = (1 + ln(1 + accessCount)) * exp(-0.05 * day
 
 Past 20 unresolved memories, `cm compress` clusters related memories by hybrid score above 0.2 using union-find. Clusters of 3 or more collapse into a single summary memory.
 
+## Reality checks (stale detection)
+
+The post-commit hook doesn't just capture new memories — it checks whether old ones are still true. When a commit removes a `package.json` dependency or deletes a file, the hook flags every unresolved memory that mentions that dependency or lists that file in its `file_paths` with a `stale_reason`. Re-flagging with the same reason is a no-op, so this stays idempotent across `git commit --amend` and rebases.
+
+`cm start` pulls flagged memories into their own "⚠ Possibly Stale" section and shows it first, ahead of pinned memories and everything else — the agent sees "verify this before relying on it" up front instead of it being buried in a type group.
+
+## Symbol-linked memories
+
+`cm analyze` doesn't just index files, functions, and classes — it links every unresolved memory to any function or class name from the AST index that its content mentions (additive, so a later run never drops a link a memory already had). The MCP tool `get_symbol_memories` and `cm why` can then look up every memory tied to a given symbol.
+
+Renaming a symbol doesn't orphan its memories: `cm analyze` diffs this run's AST extraction against the previous one, and any memory linked to the old name gets carried forward to the new one.
+
 ## Benchmark results
 
 Measured against stackmem's own real production data — not synthetic fixtures.
