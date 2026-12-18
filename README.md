@@ -114,6 +114,12 @@ cm start --local
 
 Or set `localOnly: true` in `.stackmem.json`.
 
+## Privacy & telemetry
+
+Opted out by default — telemetry only fires once you explicitly run `cm telemetry --enable` (or say yes to it in `cm init --wizard`). When on, it sends anonymous `install`/`init`/`session_start`/`daily_active` events with just the stackmem version, OS, and Node version — never code, file paths, memory content, or any identifier.
+
+Every telemetry call, including the one `npm install` itself fires on install, is wrapped in try/catch, time-bounded (2s), and never awaited by the command that triggered it — a slow or unreachable telemetry endpoint can't add latency to a command or hang an install. It's also a no-op in CI (`CI` env var) and can be force-disabled on any machine with `STACKMEM_NO_TELEMETRY=1`, regardless of the opt-in flag file's state.
+
 ## CLI commands
 
 | Command | Description |

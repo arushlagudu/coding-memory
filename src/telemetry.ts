@@ -15,7 +15,12 @@ const TELEMETRY_ENDPOINT = "https://api.stackmem.dev/telemetry";
 
 export type TelemetryEvent = "install" | "init" | "session_start" | "daily_active";
 
+// STACKMEM_NO_TELEMETRY and CI are both checked before the opt-in flag
+// file — belt-and-suspenders on top of "opted out by default," so a
+// shared/cached CI image that happens to carry a stale ~/.stackmem-telemetry
+// from an earlier step can't fire telemetry in automated environments.
 export function isTelemetryEnabled(): boolean {
+  if (process.env.STACKMEM_NO_TELEMETRY === "1" || process.env.CI) return false;
   return fs.existsSync(TELEMETRY_FLAG_PATH);
 }
 
@@ -72,6 +77,7 @@ export async function trackEvent(event: TelemetryEvent): Promise<void> {
         os: process.platform,
         node_version: process.version,
       }),
+      signal: AbortSignal.timeout(2000),
     });
   } catch {
     // Placeholder endpoint — unreachable by design. Fail silently.
