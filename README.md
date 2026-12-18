@@ -56,6 +56,12 @@ Four layers, each feeding the next:
 
 Memories load and save automatically with zero interaction.
 
+It also ships three slash commands (`.claude/commands/*.md`):
+
+- **`/remember <text>`** — `cm save $PROJECT decision "<text>"`
+- **`/recall <query>`** — `cm search --project $PROJECT "<query>"`
+- **`/why <file>`** — `cm why --project $PROJECT "<file>"`
+
 ## Cursor and Windsurf (automatic)
 
 `cm init` writes both `.cursorrules` (legacy) and `.cursor/rules/stackmem.md` (current format). The git hook keeps both current after every commit. No sync commits — files update on disk only.
