@@ -5,8 +5,8 @@
   "main": "index.js",
   "type": "module",
   "bin": {
-    "cm": "src/cli.ts",
-    "stackmem": "src/cli.ts"
+    "cm": "dist/cli.js",
+    "stackmem": "dist/cli.js"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -19,7 +19,8 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "cli": "tsx src/cli.ts",
-    "build": "tsc",
+    "build": "tsc && node scripts/chmod-bin.cjs",
+    "prepublishOnly": "npm run build",
     "test": "tsx --test src/tests/*.test.ts",
     "postinstall": "node scripts/track-install.cjs"
   },
