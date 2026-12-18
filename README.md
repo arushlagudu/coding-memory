@@ -221,13 +221,14 @@ Add the matching line to your shell's startup file (`~/.bashrc`, `~/.zshrc`, or 
 
 `stackmem-vault.vercel.app`
 
-Sign in with GitHub. Six tabs per project:
+Sign in with GitHub. Seven tabs per project:
 
 - **Memories** — with inline editing, bulk actions, filters by type/date, and per-project search
 - **Inbox** — suggested memories to review before they become permanent
 - **Files** — file tree showing which memories came from which files
 - **Fixes** — problem/solution pairs
-- **Graph** — D3.js force-directed knowledge network
+- **Stats** — total/weekly/duplicate-prevented/token-savings tiles, a top-accessed memories list, and a per-type bar chart
+- **Graph** — D3.js force-directed knowledge network (desktop-only)
 - **Timeline** — full chronological history with GitHub commit links
 
 Global features: settings page with linked devices and danger zone, keyboard shortcuts (`?`), mobile layout, global search.
