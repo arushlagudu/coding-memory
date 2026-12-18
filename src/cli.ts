@@ -3700,10 +3700,9 @@ interface GitHubAccessTokenResponse {
 //    user, and a device_code this process polls with.
 // 2. Poll access_token on an interval (GitHub tells us how long) until the
 //    user finishes authorizing in the browser, or it expires.
-// GITHUB_CLIENT_ID (src/config.ts) is a placeholder — no OAuth App is
-// registered yet, so step 1 will fail against the real GitHub API until
-// one is. The flow below is complete and real regardless, so wiring in a
-// genuine client_id later is a one-line change.
+// GITHUB_CLIENT_ID (src/config.ts) is a real, registered OAuth App's
+// client id — step 1 below gets a genuine device_code/user_code pair
+// from GitHub, not a placeholder failure.
 async function cmdLogin(): Promise<void> {
   const deviceCodeRes = await fetch(GITHUB_DEVICE_CODE_URL, {
     method: "POST",
