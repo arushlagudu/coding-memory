@@ -37,6 +37,25 @@ stackmem is live. Open Claude Code and ask "what do you know about this project?
 
 That's it. Open Claude Code and ask "what do you know about this project?" to verify.
 
+## Troubleshooting
+
+**`npm install -g stackmem` fails with `EACCES` (permission denied)** — your global npm prefix isn't writable by your user. Don't fix this with `sudo`; point npm at a prefix you own instead:
+
+```
+mkdir -p ~/.npm-global
+npm config set prefix ~/.npm-global
+```
+
+Add this to `~/.zshrc` (or `~/.bashrc`):
+
+```
+export PATH="$HOME/.npm-global/bin:$PATH"
+```
+
+Restart your shell (or run `source ~/.zshrc`), then reinstall: `npm install -g stackmem`.
+
+**`cm` is "command not found," or runs an old version after reinstalling** — your shell cached an old lookup, or an older `cm` earlier on `PATH` is shadowing the new one. Run `hash -r` (works in both zsh and bash) to clear the shell's command cache, then `which -a cm` to list every `cm` on `PATH` in lookup order — the first one is what actually runs.
+
 ## How it works
 
 Four layers, each feeding the next:
